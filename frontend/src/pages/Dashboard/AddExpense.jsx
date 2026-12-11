@@ -3,6 +3,8 @@ import { Link, useNavigate } from 'react-router-dom';
 import {
   saveTransaction,
   deleteTransaction,
+  getStoredTransactions,
+  findDuplicateTransaction,
   getBankNotificationAuditLog,
   saveBankNotificationAuditLog,
   clearBankNotificationAuditLog,
@@ -10,12 +12,18 @@ import {
 } from '../../utils/transactionStore';
 import {
   parseBankSMS,
+  inferCategory,
   BANK_SMS_SAMPLES,
+  DEMO_SMS,
+  isValidISODate,
+  toLocalISODate,
+  MAX_TRANSACTION_AMOUNT,
   playNotificationSound,
   requestNotificationPermission,
   showNativeBankNotification,
   scanClipboardForBankSMS
 } from '../../utils/smsParser';
+import { calculateWalletSummary, projectBalance, formatINR } from '../../utils/walletBalance';
 import { performReceiptOCR, parseReceiptText, SAMPLE_RECEIPTS } from '../../utils/receiptParser';
 
 export default function AddExpense() {
@@ -41,17 +49,16 @@ export default function AddExpense() {
   const [statusMessage, setStatusMessage] = useState(null);
   const [errorMessage, setErrorMessage] = useState('');
 
-  // 1. Bank SMS & Automated Notification State
+  // 1. Bank SMS Parsing State (nothing is saved until the user reviews and confirms)
   const [smsInput, setSmsInput] = useState('');
   const [parsedSmsResult, setParsedSmsResult] = useState(null);
-  const [activeSmsSubTab, setActiveSmsSubTab] = useState('simulator'); // 'simulator' | 'stream' | 'clipboard' | 'webhook' | 'custom'
-  const [lastAutoProcessed, setLastAutoProcessed] = useState(null);
+  const [smsDraft, setSmsDraft] = useState(null); // editable copy of the extracted details
+  const [smsSource, setSmsSource] = useState(''); // e.g. 'Pasted SMS', 'Demo SMS (Salary credit)'
+  const [smsConfirm, setSmsConfirm] = useState(null); // open confirmation step: { candidate, duplicate, balanceBefore, balanceAfter }
+  const [activeSmsSubTab, setActiveSmsSubTab] = useState('paste'); // 'paste' | 'simulator' | 'clipboard'
   const [auditLog, setAuditLog] = useState(() => getBankNotificationAuditLog());
 
-  // Automation Settings
-  const [autoSaveEnabled, setAutoSaveEnabled] = useState(() => {
-    return localStorage.getItem('smart_expenses_autosave') !== 'false';
-  });
+  // Notification Settings
   const [soundEnabled, setSoundEnabled] = useState(() => {
     return localStorage.getItem('smart_expenses_sound_enabled') !== 'false';
   });
@@ -59,22 +66,12 @@ export default function AddExpense() {
     return typeof Notification !== 'undefined' && Notification.permission === 'granted';
   });
 
-  // Streaming / Hands-Free Daemon State
-  const [isStreaming, setIsStreaming] = useState(false);
-  const [streamCount, setStreamCount] = useState(0);
-  const streamTimerRef = useRef(null);
-  const streamIndexRef = useRef(0);
-
   // Clipboard Auto-Detect State
   const [clipboardAutoDetect, setClipboardAutoDetect] = useState(false);
+  const lastClipboardTextRef = useRef('');
 
-  // Webhook State
-  const [webhookCopied, setWebhookCopied] = useState(false);
-  const [webhookTestStatus, setWebhookTestStatus] = useState(null);
-  const webhookUrl = 'http://localhost:8000/api/bank-notifications/webhook/';
-  const lastProcessedIdRef = useRef(0);
-
-  // Purge any old HDFC transactions from localStorage on mount
+  // Purge any old HDFC demo transactions from localStorage on mount
+  // (transactions the user confirmed from a Bank SMS are always kept)
   useEffect(() => {
     try {
       const savedTxs = localStorage.getItem('smart_expenses_transactions');
@@ -82,6 +79,7 @@ export default function AddExpense() {
         const txs = JSON.parse(savedTxs);
         if (Array.isArray(txs)) {
           const cleaned = txs.filter((t) => {
+            if (t && t.source === 'Bank SMS') return true;
             const str = (t.name + ' ' + (t.merchant || '') + ' ' + (t.notes || '') + ' ' + (t.time || '')).toLowerCase();
             return !str.includes('hdfc');
           });
@@ -97,6 +95,7 @@ export default function AddExpense() {
         const audit = JSON.parse(savedAudit);
         if (Array.isArray(audit)) {
           const cleanedAudit = audit.filter((a) => {
+            if (a && a.confirmed) return true;
             const str = ((a.bankName || '') + ' ' + (a.merchant || '') + ' ' + (a.rawText || '')).toLowerCase();
             return !str.includes('hdfc');
           });
@@ -156,46 +155,17 @@ export default function AddExpense() {
     };
   }, []);
 
-  // Cleanup auto-stream timer on unmount
-  useEffect(() => {
-    return () => {
-      if (streamTimerRef.current) {
-        clearInterval(streamTimerRef.current);
-      }
-    };
-  }, []);
-
-  // Background Webhook Poller: Checks backend for incoming phone SMS every 5 seconds
-  useEffect(() => {
-    const pollBackendWebhooks = async () => {
-      try {
-        const res = await fetch(`http://localhost:8000/api/bank-notifications/recent/?since_id=${lastProcessedIdRef.current}`);
-        if (!res.ok) return;
-        const data = await res.json();
-        if (data.notifications && data.notifications.length > 0) {
-          data.notifications.forEach((item) => {
-            if (item.id > lastProcessedIdRef.current) {
-              lastProcessedIdRef.current = item.id;
-              processIncomingBankNotification(item.raw_message, item.sender, 'Android SMS Webhook');
-            }
-          });
-        }
-      } catch {}
-    };
-
-    const poller = setInterval(pollBackendWebhooks, 5000);
-    return () => clearInterval(poller);
-  }, []);
-
-  // Window Focus Clipboard Auto-Sniffer
+  // Window Focus Clipboard Check: loads a copied bank SMS for review (never saves it)
   useEffect(() => {
     if (!clipboardAutoDetect) return;
 
     const handleWindowFocus = async () => {
       try {
         const res = await scanClipboardForBankSMS();
-        if (res && res.parsed && res.parsed.success) {
-          processIncomingBankNotification(res.rawText, 'Clipboard', 'Clipboard Auto-Detect');
+        const text = res?.rawText?.trim();
+        if (text && res.parsed?.success && text !== lastClipboardTextRef.current) {
+          lastClipboardTextRef.current = text;
+          loadSmsForReview(text, 'Clipboard', 'Clipboard');
         }
       } catch {}
     };
@@ -204,13 +174,7 @@ export default function AddExpense() {
     return () => window.removeEventListener('focus', handleWindowFocus);
   }, [clipboardAutoDetect]);
 
-  // Persist Automation Settings
-  const toggleAutoSave = () => {
-    const nextVal = !autoSaveEnabled;
-    setAutoSaveEnabled(nextVal);
-    localStorage.setItem('smart_expenses_autosave', nextVal ? 'true' : 'false');
-  };
-
+  // Persist Notification Settings
   const toggleSound = () => {
     const nextVal = !soundEnabled;
     setSoundEnabled(nextVal);
@@ -228,7 +192,7 @@ export default function AddExpense() {
         bankName: 'Smart Expenses',
         bankIcon: '⚡',
         amount: 0,
-        merchant: 'Bank SMS Listener Active',
+        merchant: 'Alerts enabled for confirmed Bank SMS transactions',
         category: 'System',
         isIncome: true
       });
@@ -236,216 +200,264 @@ export default function AddExpense() {
   };
 
   // =========================================================================
-  // CORE ENGINE: Process Incoming Bank Message Notification Automatically
+  // BANK SMS PARSING: Process SMS -> review & edit -> Confirm & Save
   // =========================================================================
-  const processIncomingBankNotification = (rawSms, sender = '', sourceTag = 'Bank Notification') => {
-    setErrorMessage('');
-    const parsed = parseBankSMS(rawSms, sender);
+  const draftFromParsed = (parsed) => ({
+    type: parsed.isIncome ? 'credit' : 'debit',
+    amount: parsed.amount ? String(parsed.amount) : '',
+    merchant: parsed.merchant || '',
+    date: parsed.date || toLocalISODate(new Date()),
+    category: parsed.category || (parsed.isIncome ? 'Other Income' : 'Other Expenses')
+  });
 
-    if (!parsed || !parsed.success) {
-      setErrorMessage('Could not extract a valid financial amount from the bank message.');
+  const resetSmsReview = () => {
+    setParsedSmsResult(null);
+    setSmsDraft(null);
+    setSmsConfirm(null);
+    setSmsSource('');
+  };
+
+  // Parses an SMS and shows the extracted details for review. It never saves anything.
+  const loadSmsForReview = (rawSms, sender = '', sourceLabel = 'Pasted SMS') => {
+    setErrorMessage('');
+    setStatusMessage(null);
+    setSmsInput(rawSms);
+    const parsed = parseBankSMS(rawSms, sender);
+    if (!parsed) {
+      resetSmsReview();
+      setErrorMessage('Please paste a bank SMS first, or click a Demo SMS button.');
       return;
     }
-
-    setSmsInput(rawSms);
     setParsedSmsResult(parsed);
+    setSmsSource(sourceLabel);
+    setSmsConfirm(null);
+    // Offer an editable draft whenever the SMS looks like a transaction, so missing
+    // details (e.g. the amount) can be filled in by hand
+    setSmsDraft(parsed.type || parsed.amount ? draftFromParsed(parsed) : null);
+  };
 
-    const signedAmount = parsed.isIncome ? Math.abs(parsed.amount) : -Math.abs(parsed.amount);
-    const icon = parsed.isIncome ? '💰' : '⚡';
+  const handleProcessSms = () => {
+    if (!smsInput.trim()) {
+      resetSmsReview();
+      setErrorMessage('Please paste a bank SMS first, or click a Demo SMS button.');
+      return;
+    }
+    loadSmsForReview(smsInput, '', smsSource || 'Pasted SMS');
+  };
 
-    const newTxId = Date.now();
-    const newTx = {
-      id: newTxId,
-      date: parsed.date,
-      time: `Auto (${parsed.bankName})`,
-      name: parsed.merchant,
-      merchant: parsed.merchant,
-      category: parsed.category,
-      amount: signedAmount,
-      method: parsed.method,
-      icon: icon,
-      isIncome: parsed.isIncome,
-      notes: `Auto-parsed from ${parsed.bankName} notification${parsed.refNumber ? ` (Ref: ${parsed.refNumber})` : ''}`,
-      receiptFileName: null,
-    };
+  const handleClearSms = () => {
+    setSmsInput('');
+    resetSmsReview();
+    setErrorMessage('');
+  };
 
-    if (autoSaveEnabled) {
-      // 1. Commit directly to transaction store & dispatch reactivity events
-      saveTransaction(newTx);
+  // Demo mode: fills the input with a sample SMS; the user then clicks Process SMS
+  const handleDemoSms = (kind) => {
+    setSmsInput(kind === 'salary' ? DEMO_SMS.salary() : DEMO_SMS.expense());
+    resetSmsReview();
+    setSmsSource(kind === 'salary' ? 'Demo SMS (Salary credit)' : 'Demo SMS (Expense debit)');
+    setErrorMessage('');
+    setStatusMessage(null);
+  };
 
-      // 2. Log in audit history
-      const auditEntry = {
-        ...parsed,
-        txId: newTxId,
-        source: sourceTag,
-        timestamp: new Date().toISOString()
-      };
-      saveBankNotificationAuditLog(auditEntry);
-      setAuditLog(getBankNotificationAuditLog());
-      setLastAutoProcessed({ ...parsed, txId: newTxId, source: sourceTag });
-
-      // 3. Trigger global in-app floating banner and crystal chime
-      broadcastBankNotification({ ...parsed, txId: newTxId }, sourceTag);
-
-      // 4. Trigger native desktop push notification if enabled
-      if (desktopNotifEnabled) {
-        showNativeBankNotification(parsed);
-      }
-
-      // 5. Update localized status message with quick undo
-      setStatusMessage({
-        type: parsed.isIncome ? 'income' : 'expense',
-        amount: parsed.amount.toLocaleString('en-IN', { minimumFractionDigits: 2 }),
-        category: parsed.category,
-        merchant: parsed.merchant,
-        method: parsed.method,
-        source: `⚡ Auto-Logged: ${parsed.bankName}`,
-        txId: newTxId
-      });
-    } else {
-      setStatusMessage(null);
+  // Typing in the SMS box makes any earlier preview stale
+  const handleSmsChange = (text) => {
+    setSmsInput(text);
+    if (parsedSmsResult || smsDraft) {
+      resetSmsReview();
     }
   };
 
-  // Manual Trigger: User approves transaction manually if auto-save was turned off
-  const handleSaveSmsTransaction = () => {
-    if (!parsedSmsResult || !parsedSmsResult.success) {
-      setErrorMessage('Could not extract a valid amount from the SMS text.');
+  const updateSmsDraft = (field, value) => {
+    setSmsConfirm(null);
+    setSmsDraft((prev) => {
+      if (!prev) return prev;
+      const next = { ...prev, [field]: value };
+      if (field === 'type' && value !== prev.type) {
+        // Switching credit/debit switches the category list, so re-infer the category
+        next.category = inferCategory(parsedSmsResult?.rawText || '', value === 'credit', next.merchant);
+      }
+      return next;
+    });
+  };
+
+  const validateSmsDraft = (draft) => {
+    const problems = [];
+    if (draft.type !== 'credit' && draft.type !== 'debit') {
+      problems.push('Choose whether this is a credit or a debit.');
+    }
+    const amountText = String(draft.amount).trim();
+    const value = Number(amountText);
+    if (!amountText || !Number.isFinite(value) || value <= 0) {
+      problems.push('Enter an amount greater than ₹0.');
+    } else if (!/^\d+(\.\d{1,2})?$/.test(amountText)) {
+      problems.push('The amount can have at most 2 decimal places.');
+    } else if (value > MAX_TRANSACTION_AMOUNT) {
+      problems.push('The amount is above the ₹1 crore limit for a single transaction.');
+    }
+    if (!draft.merchant.trim()) {
+      problems.push('Enter a description or merchant name.');
+    } else if (draft.merchant.trim().length > 60) {
+      problems.push('Keep the description under 60 characters.');
+    }
+    if (!isValidISODate(draft.date)) {
+      problems.push('Enter a valid transaction date.');
+    } else if (draft.date > toLocalISODate(new Date())) {
+      problems.push('The transaction date cannot be in the future.');
+    } else if (draft.date < '2000-01-01') {
+      problems.push('The transaction date looks incorrect (before the year 2000).');
+    }
+    if (!draft.category) {
+      problems.push('Choose a category.');
+    }
+    return problems;
+  };
+
+  const buildSmsTransaction = (draft) => {
+    const isIncome = draft.type === 'credit';
+    const value = Math.round(Number(draft.amount) * 100) / 100;
+    const categoryList = isIncome ? incomeCategories : expenseCategories;
+    const accountRef = parsedSmsResult?.accountRef || null;
+    const refNumber = parsedSmsResult?.refNumber || null;
+    return {
+      id: Date.now(),
+      date: draft.date,
+      time: 'Bank SMS',
+      name: draft.merchant.trim(),
+      merchant: draft.merchant.trim(),
+      category: draft.category,
+      amount: isIncome ? value : -value,
+      method: parsedSmsResult?.method || 'Bank Direct Transfer (NEFT / IMPS)',
+      icon: categoryList.find((c) => c.label === draft.category)?.icon || (isIncome ? '💰' : '💳'),
+      isIncome,
+      type: isIncome ? 'credit' : 'debit',
+      source: 'Bank SMS',
+      accountRef,
+      refNumber,
+      bankName: parsedSmsResult?.bankName || 'Bank SMS',
+      smsFingerprint: parsedSmsResult?.fingerprint || null,
+      notes: `From bank SMS${accountRef ? ` (A/c ${accountRef})` : ''}${refNumber ? ` • Ref ${refNumber}` : ''}`,
+      receiptFileName: null
+    };
+  };
+
+  const duplicateMessage = (match) =>
+    `Duplicate blocked: this SMS has already been saved ("${match.merchant || match.name}", ₹${formatINR(match.amount)} on ${match.date}). It was not saved again.`;
+
+  // Step 1 of saving: validate and open the confirmation step
+  const handleRequestSmsSave = () => {
+    setErrorMessage('');
+    if (!smsDraft) return;
+    const problems = validateSmsDraft(smsDraft);
+    if (problems.length > 0) {
+      setErrorMessage(problems.join(' '));
+      return;
+    }
+    const candidate = buildSmsTransaction(smsDraft);
+    const transactions = getStoredTransactions();
+    const duplicate = findDuplicateTransaction(candidate, transactions);
+    if (duplicate?.kind === 'exact') {
+      setErrorMessage(duplicateMessage(duplicate.match));
+      return;
+    }
+    const balanceBefore = calculateWalletSummary(transactions).balance;
+    setSmsConfirm({
+      candidate,
+      duplicate,
+      balanceBefore,
+      balanceAfter: projectBalance(balanceBefore, candidate.amount, candidate.isIncome)
+    });
+  };
+
+  // Step 2 of saving: the user confirmed, so persist the transaction
+  const handleConfirmSmsSave = () => {
+    if (!smsConfirm) return;
+    const tx = { ...smsConfirm.candidate, id: Date.now(), createdAt: new Date().toISOString() };
+
+    // Re-check right before writing (guards against double clicks and other open tabs)
+    const duplicate = findDuplicateTransaction(tx);
+    if (duplicate?.kind === 'exact') {
+      setSmsConfirm(null);
+      setErrorMessage(duplicateMessage(duplicate.match));
       return;
     }
 
-    const signedAmount = parsedSmsResult.isIncome ? Math.abs(parsedSmsResult.amount) : -Math.abs(parsedSmsResult.amount);
-    const newTxId = Date.now();
-    const newTx = {
-      id: newTxId,
-      date: parsedSmsResult.date,
-      time: `Auto (${parsedSmsResult.bankName})`,
-      name: parsedSmsResult.merchant,
-      merchant: parsedSmsResult.merchant,
-      category: parsedSmsResult.category,
-      amount: signedAmount,
-      method: parsedSmsResult.method,
-      icon: parsedSmsResult.isIncome ? '💰' : '⚡',
-      isIncome: parsedSmsResult.isIncome,
-      notes: `Auto-parsed from bank SMS${parsedSmsResult.refNumber ? ` (Ref: ${parsedSmsResult.refNumber})` : ''}`,
-      receiptFileName: null,
+    saveTransaction(tx);
+
+    const historyEntry = {
+      txId: tx.id,
+      confirmed: true,
+      source: smsSource || 'Pasted SMS',
+      merchant: tx.merchant,
+      amount: Math.abs(tx.amount),
+      isIncome: tx.isIncome,
+      category: tx.category,
+      date: tx.date,
+      method: tx.method,
+      accountRef: tx.accountRef,
+      bankName: tx.bankName,
+      bankIcon: parsedSmsResult?.bankIcon || (tx.isIncome ? '💰' : '🏦'),
+      rawText: parsedSmsResult?.rawText || '', // account numbers already masked by the parser
+      timestamp: tx.createdAt
     };
-
-    saveTransaction(newTx);
-
-    saveBankNotificationAuditLog({
-      ...parsedSmsResult,
-      txId: newTxId,
-      source: 'Approved SMS',
-      timestamp: new Date().toISOString()
-    });
+    saveBankNotificationAuditLog(historyEntry);
     setAuditLog(getBankNotificationAuditLog());
-    setLastAutoProcessed({ ...parsedSmsResult, txId: newTxId, source: 'Approved SMS' });
+    broadcastBankNotification(historyEntry, 'Bank SMS (confirmed by you)');
+    if (desktopNotifEnabled) {
+      showNativeBankNotification(historyEntry);
+    }
 
     setStatusMessage({
-      type: parsedSmsResult.isIncome ? 'income' : 'expense',
-      amount: parsedSmsResult.amount.toLocaleString('en-IN', { minimumFractionDigits: 2 }),
-      category: parsedSmsResult.category,
-      merchant: parsedSmsResult.merchant,
-      method: parsedSmsResult.method,
-      source: `Bank SMS Alert (${parsedSmsResult.bankName})`,
-      txId: newTxId
+      type: tx.isIncome ? 'income' : 'expense',
+      amount: formatINR(tx.amount),
+      category: tx.category,
+      merchant: tx.merchant,
+      method: tx.method,
+      source: 'Bank SMS',
+      txId: tx.id,
+      balanceAfter: calculateWalletSummary(getStoredTransactions()).balance
     });
+
+    setSmsInput('');
+    resetSmsReview();
   };
 
-  // Revert / Undo an auto-logged transaction
+  // Revert / Undo a saved transaction (also removes it from the Bank SMS history)
   const handleUndoTransaction = (txId) => {
     if (txId) {
       deleteTransaction(txId);
       setStatusMessage(null);
-      setLastAutoProcessed(null);
       setAuditLog(getBankNotificationAuditLog());
     }
   };
 
-  // Real-time Textarea Typing
-  const handleSmsChange = (text) => {
-    setSmsInput(text);
-    const res = parseBankSMS(text);
-    setParsedSmsResult(res);
+  // Field styles for the editable SMS preview (match the manual entry form)
+  const smsLabelStyle = { display: 'block', fontSize: '0.74rem', color: '#94a3b8', textTransform: 'uppercase', fontWeight: 700, marginBottom: '0.35rem' };
+  const smsFieldStyle = {
+    width: '100%',
+    padding: '0.65rem 0.85rem',
+    borderRadius: '12px',
+    background: 'rgba(7, 21, 46, 0.75)',
+    border: '1px solid rgba(255, 255, 255, 0.2)',
+    color: '#ffffff',
+    fontSize: '0.95rem',
+    outline: 'none',
+    boxShadow: 'inset 0 2px 4px rgba(0,0,0,0.3)',
+    boxSizing: 'border-box'
   };
 
-  // Hands-Free Live Bank Stream Simulator (Emits a real bank SMS every 8.5 seconds)
-  const toggleAutoStream = () => {
-    if (isStreaming) {
-      if (streamTimerRef.current) {
-        clearInterval(streamTimerRef.current);
-      }
-      setIsStreaming(false);
-    } else {
-      setIsStreaming(true);
-
-      // Trigger first immediately
-      const sample = BANK_SMS_SAMPLES[streamIndexRef.current % BANK_SMS_SAMPLES.length];
-      processIncomingBankNotification(sample.sms, sample.sender, `${sample.bank} Auto-Stream`);
-      streamIndexRef.current += 1;
-      setStreamCount((c) => c + 1);
-
-      // Then interval every 8.5s
-      streamTimerRef.current = setInterval(() => {
-        const nextSample = BANK_SMS_SAMPLES[streamIndexRef.current % BANK_SMS_SAMPLES.length];
-        processIncomingBankNotification(nextSample.sms, nextSample.sender, `${nextSample.bank} Auto-Stream`);
-        streamIndexRef.current += 1;
-        setStreamCount((c) => c + 1);
-      }, 8500);
-    }
-  };
-
-  // Scan Clipboard for Bank SMS
+  // Read the clipboard once and load any SMS for review
   const handleScanClipboard = async () => {
     try {
       const res = await scanClipboardForBankSMS();
-      if (res && res.parsed && res.parsed.success) {
-        processIncomingBankNotification(res.rawText, 'Clipboard', 'Clipboard Auto-Detect');
-      } else if (res && res.rawText) {
-        setErrorMessage(`Clipboard text detected ("${res.rawText.slice(0, 45)}..."), but no valid bank transaction amount was identified.`);
+      if (res && res.rawText && res.rawText.trim()) {
+        lastClipboardTextRef.current = res.rawText.trim();
+        loadSmsForReview(res.rawText.trim(), 'Clipboard', 'Clipboard');
       } else {
         setErrorMessage('Clipboard is empty or contains non-text content.');
       }
     } catch {
-      setErrorMessage('Browser clipboard permission not granted. Please allow clipboard access or paste directly in the custom input.');
-    }
-  };
-
-  // Send Test Phone Webhook
-  const handleTestWebhook = async () => {
-    setWebhookTestStatus('testing');
-    const sample = BANK_SMS_SAMPLES[Math.floor(Math.random() * BANK_SMS_SAMPLES.length)];
-    try {
-      const response = await fetch(webhookUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sender: sample.sender,
-          message: sample.sms,
-          timestamp: new Date().toISOString()
-        })
-      });
-      if (response.ok) {
-        setWebhookTestStatus('success');
-        processIncomingBankNotification(sample.sms, sample.sender, 'Android Phone SMS (Webhook Verified)');
-      } else {
-        setWebhookTestStatus('fallback');
-        processIncomingBankNotification(sample.sms, sample.sender, 'Android Phone SMS (Webhook Inflow)');
-      }
-    } catch {
-      setWebhookTestStatus('fallback');
-      processIncomingBankNotification(sample.sms, sample.sender, 'Android Phone SMS (Webhook Inflow)');
-    }
-    setTimeout(() => setWebhookTestStatus(null), 4000);
-  };
-
-  // Copy Webhook URL to clipboard
-  const handleCopyWebhookUrl = () => {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(webhookUrl);
-      setWebhookCopied(true);
-      setTimeout(() => setWebhookCopied(false), 2500);
+      setErrorMessage('Browser clipboard permission not granted. Please allow clipboard access or paste the SMS into the Paste Bank SMS box.');
     }
   };
 
@@ -467,10 +479,12 @@ export default function AddExpense() {
       setOcrProgress({ status: 'Starting Neural Vision Scanner...', progress: 15 });
 
       try {
+        setErrorMessage('');
         const res = await performReceiptOCR(reader.result, (prog) => {
           setOcrProgress(prog);
         });
         setOcrResult(res);
+        if (!res.success) setErrorMessage(res.error || 'Could not extract a valid amount from the receipt.');
       } catch (err) {
         console.error('OCR failed', err);
       } finally {
@@ -529,12 +543,12 @@ export default function AddExpense() {
   // Transfer Parsed Data into Manual Form for Editing
   const transferToManualForm = (data, isFromSms = true) => {
     setTransactionType(data.isIncome ? 'income' : 'expense');
-    setAmount(data.amount.toString());
+    setAmount(Number(data.amount) > 0 ? String(data.amount) : '');
     setCategory(data.category);
     setMerchant(data.merchant);
     setDate(data.date);
     setPaymentMethod(data.method);
-    setNotes(isFromSms ? `SMS: ${data.rawText.slice(0, 100)}...` : `Receipt scanned: ${data.merchant}`);
+    setNotes(isFromSms ? `SMS: ${String(data.rawText || '').slice(0, 100)}...` : `Receipt scanned: ${data.merchant}`);
     setCollectionMode('manual');
   };
 
@@ -636,7 +650,7 @@ export default function AddExpense() {
             className={`add-expense-tab-btn ${collectionMode === 'sms' ? 'active-sms' : ''}`}
           >
             <span>⚡</span>
-            <span>Bank SMS & Alerts (Auto)</span>
+            <span>Bank SMS</span>
           </button>
 
           <button
@@ -687,6 +701,11 @@ export default function AddExpense() {
             <div style={{ fontSize: '0.84rem', color: '#cbd5e1', marginTop: '0.25rem' }}>
               Merchant: <strong>{statusMessage.merchant}</strong> • Category: <strong>{statusMessage.category}</strong> • Method: <strong>{statusMessage.method}</strong> • Source: <span style={{ color: '#fcd34d' }}>{statusMessage.source}</span>
             </div>
+            {statusMessage.balanceAfter !== undefined && (
+              <div style={{ fontSize: '0.84rem', color: '#e2e8f0', marginTop: '0.25rem' }}>
+                Wallet balance is now <strong>{statusMessage.balanceAfter < 0 ? '-' : ''}₹{formatINR(statusMessage.balanceAfter)}</strong>
+              </div>
+            )}
           </div>
 
           <div style={{ display: 'flex', gap: '0.6rem', alignItems: 'center' }}>
@@ -707,6 +726,24 @@ export default function AddExpense() {
               >
                 ↩ Undo
               </button>
+            )}
+
+            {statusMessage.balanceAfter !== undefined && (
+              <Link
+                to="/dashboard"
+                style={{
+                  fontSize: '0.85rem',
+                  padding: '0.45rem 1rem',
+                  borderRadius: '10px',
+                  backgroundColor: 'rgba(255, 255, 255, 0.12)',
+                  color: '#ffffff',
+                  fontWeight: 700,
+                  textDecoration: 'none',
+                  border: '1px solid rgba(255, 255, 255, 0.25)'
+                }}
+              >
+                Wallet & Overview &rarr;
+              </Link>
             )}
 
             <Link
@@ -747,11 +784,11 @@ export default function AddExpense() {
       <div className="add-expense-card">
 
         {/* ============================================================== */}
-        {/* MODE 1: AUTOMATIC BANK NOTIFICATION & SMS ALERT ENGINE         */}
+        {/* MODE 1: BANK SMS PARSING (paste / demo SMS -> review -> confirm) */}
         {/* ============================================================== */}
         {collectionMode === 'sms' && (
           <div>
-            {/* 1. Live Bank Notification Listener Header & Controls */}
+            {/* 1. Bank SMS Parser Header & Controls */}
             <div style={{
               background: 'linear-gradient(135deg, rgba(8, 28, 65, 0.85) 0%, rgba(13, 37, 85, 0.75) 100%)',
               border: '1px solid rgba(56, 189, 248, 0.35)',
@@ -771,7 +808,7 @@ export default function AddExpense() {
                     animation: 'pulse 1.8s infinite'
                   }} />
                   <span style={{ fontSize: '0.92rem', fontWeight: 800, color: '#f8fafc', letterSpacing: '-0.01em' }}>
-                    Live Bank Notification Listener: ACTIVE
+                    Bank SMS Parser
                   </span>
                   <span style={{
                     fontSize: '0.72rem',
@@ -782,34 +819,11 @@ export default function AddExpense() {
                     border: '1px solid rgba(56, 189, 248, 0.3)',
                     fontWeight: 700
                   }}>
-                    99% Accuracy Engine
+                    You confirm every save
                   </span>
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
-                  {/* Auto-Save Toggle */}
-                  <button
-                    type="button"
-                    onClick={toggleAutoSave}
-                    style={{
-                      background: autoSaveEnabled ? 'rgba(16, 185, 129, 0.25)' : 'rgba(255, 255, 255, 0.08)',
-                      border: `1px solid ${autoSaveEnabled ? 'rgba(16, 185, 129, 0.5)' : 'rgba(255, 255, 255, 0.15)'}`,
-                      borderRadius: '10px',
-                      padding: '0.35rem 0.75rem',
-                      color: autoSaveEnabled ? '#6ee7b7' : '#cbd5e1',
-                      fontSize: '0.76rem',
-                      fontWeight: 700,
-                      cursor: 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '0.35rem'
-                    }}
-                    title="When enabled, every incoming bank SMS immediately saves to the ledger without waiting for manual confirmation"
-                  >
-                    <span>⚡ Instant Auto-Save:</span>
-                    <span>{autoSaveEnabled ? 'ON' : 'OFF'}</span>
-                  </button>
-
                   {/* Sound Chime Toggle */}
                   <button
                     type="button"
@@ -827,7 +841,7 @@ export default function AddExpense() {
                       alignItems: 'center',
                       gap: '0.3rem'
                     }}
-                    title="Audio chime plays when bank transaction is captured"
+                    title="Audio chime plays when a confirmed transaction is saved"
                   >
                     <span>{soundEnabled ? '🔊 Sound: ON' : '🔇 Sound: OFF'}</span>
                   </button>
@@ -859,12 +873,13 @@ export default function AddExpense() {
               </div>
 
               <p style={{ margin: 0, fontSize: '0.84rem', color: '#93c5fd', lineHeight: 1.5 }}>
-                Automatically parses bank message notifications (SBI, ICICI, Axis, Kotak, GPay, PhonePe, Paytm),
-                extracts debits, merchant name, category, and payment method, then directly commits records to your smart ledger.
+                Paste a bank transaction SMS (or use a Demo SMS). The parser extracts the credit/debit type, amount,
+                description, date and a masked account reference, and shows them for you to check and edit. Nothing is saved
+                until you confirm. This app does not read SMS from your phone and is not connected to any bank.
               </p>
             </div>
 
-            {/* 2. Automated Notification Inflow Channels (Sub-Tabs) */}
+            {/* 2. SMS Input Options (Sub-Tabs) */}
             <div style={{ marginBottom: '1.5rem' }}>
               <div style={{
                 display: 'flex',
@@ -875,146 +890,163 @@ export default function AddExpense() {
                 gap: '0.35rem',
                 flexWrap: 'wrap'
               }}>
-                <button
-                  type="button"
-                  onClick={() => setActiveSmsSubTab('simulator')}
-                  style={{
-                    flex: 1,
-                    minWidth: '130px',
-                    padding: '0.55rem 0.85rem',
-                    borderRadius: '10px',
-                    background: activeSmsSubTab === 'simulator' ? 'rgba(37, 99, 235, 0.4)' : 'transparent',
-                    border: activeSmsSubTab === 'simulator' ? '1px solid rgba(56, 189, 248, 0.5)' : '1px solid transparent',
-                    color: activeSmsSubTab === 'simulator' ? '#ffffff' : '#94a3b8',
-                    fontSize: '0.82rem',
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '0.4rem'
-                  }}
-                >
-                  <span>⚡</span>
-                  <span>1-Click Bank Alerts</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setActiveSmsSubTab('stream')}
-                  style={{
-                    flex: 1,
-                    minWidth: '130px',
-                    padding: '0.55rem 0.85rem',
-                    borderRadius: '10px',
-                    background: activeSmsSubTab === 'stream' ? 'rgba(37, 99, 235, 0.4)' : 'transparent',
-                    border: activeSmsSubTab === 'stream' ? '1px solid rgba(56, 189, 248, 0.5)' : '1px solid transparent',
-                    color: activeSmsSubTab === 'stream' ? '#ffffff' : '#94a3b8',
-                    fontSize: '0.82rem',
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '0.4rem'
-                  }}
-                >
-                  <span>🔄</span>
-                  <span>Hands-Free Auto-Stream</span>
-                  {isStreaming && (
-                    <span style={{
-                      width: '8px',
-                      height: '8px',
-                      borderRadius: '50%',
-                      background: '#34d399',
-                      display: 'inline-block'
-                    }} />
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setActiveSmsSubTab('clipboard')}
-                  style={{
-                    flex: 1,
-                    minWidth: '130px',
-                    padding: '0.55rem 0.85rem',
-                    borderRadius: '10px',
-                    background: activeSmsSubTab === 'clipboard' ? 'rgba(37, 99, 235, 0.4)' : 'transparent',
-                    border: activeSmsSubTab === 'clipboard' ? '1px solid rgba(56, 189, 248, 0.5)' : '1px solid transparent',
-                    color: activeSmsSubTab === 'clipboard' ? '#ffffff' : '#94a3b8',
-                    fontSize: '0.82rem',
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '0.4rem'
-                  }}
-                >
-                  <span>📋</span>
-                  <span>Clipboard Auto-Detect</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setActiveSmsSubTab('webhook')}
-                  style={{
-                    flex: 1,
-                    minWidth: '130px',
-                    padding: '0.55rem 0.85rem',
-                    borderRadius: '10px',
-                    background: activeSmsSubTab === 'webhook' ? 'rgba(37, 99, 235, 0.4)' : 'transparent',
-                    border: activeSmsSubTab === 'webhook' ? '1px solid rgba(56, 189, 248, 0.5)' : '1px solid transparent',
-                    color: activeSmsSubTab === 'webhook' ? '#ffffff' : '#94a3b8',
-                    fontSize: '0.82rem',
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '0.4rem'
-                  }}
-                >
-                  <span>📱</span>
-                  <span>Connect Android Phone</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setActiveSmsSubTab('custom')}
-                  style={{
-                    flex: 1,
-                    minWidth: '110px',
-                    padding: '0.55rem 0.85rem',
-                    borderRadius: '10px',
-                    background: activeSmsSubTab === 'custom' ? 'rgba(37, 99, 235, 0.4)' : 'transparent',
-                    border: activeSmsSubTab === 'custom' ? '1px solid rgba(56, 189, 248, 0.5)' : '1px solid transparent',
-                    color: activeSmsSubTab === 'custom' ? '#ffffff' : '#94a3b8',
-                    fontSize: '0.82rem',
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '0.4rem'
-                  }}
-                >
-                  <span>✍️</span>
-                  <span>Custom SMS</span>
-                </button>
+                {[
+                  { key: 'paste', icon: '✍️', label: 'Paste Bank SMS' },
+                  { key: 'simulator', icon: '⚡', label: 'Sample Bank SMS' },
+                  { key: 'clipboard', icon: '📋', label: 'Clipboard' }
+                ].map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setActiveSmsSubTab(tab.key)}
+                    style={{
+                      flex: 1,
+                      minWidth: '130px',
+                      padding: '0.55rem 0.85rem',
+                      borderRadius: '10px',
+                      background: activeSmsSubTab === tab.key ? 'rgba(37, 99, 235, 0.4)' : 'transparent',
+                      border: activeSmsSubTab === tab.key ? '1px solid rgba(56, 189, 248, 0.5)' : '1px solid transparent',
+                      color: activeSmsSubTab === tab.key ? '#ffffff' : '#94a3b8',
+                      fontSize: '0.82rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '0.4rem'
+                    }}
+                  >
+                    <span>{tab.icon}</span>
+                    <span>{tab.label}</span>
+                  </button>
+                ))}
               </div>
             </div>
 
-            {/* SUB-TAB 1: 1-Click Bank Alerts Simulator */}
+            {/* SUB-TAB 1: Paste Bank SMS (main parsing interface) */}
+            {activeSmsSubTab === 'paste' && (
+              <div style={{ marginBottom: '1.75rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.5rem', flexWrap: 'wrap', gap: '0.4rem' }}>
+                  <label htmlFor="bank-sms-input" style={{ fontSize: '0.92rem', fontWeight: 700, color: '#e2e8f0' }}>
+                    Paste a Bank Transaction SMS:
+                  </label>
+                  <span style={{ fontSize: '0.78rem', color: '#93c5fd' }}>
+                    Works with typical Indian bank credit / debit SMS formats
+                  </span>
+                </div>
+                <textarea
+                  id="bank-sms-input"
+                  rows={3}
+                  value={smsInput}
+                  onChange={(e) => handleSmsChange(e.target.value)}
+                  placeholder="e.g. Dear Customer, Your A/C XX1234 has been credited with INR 40000.00 towards SALARY on 01-Dec-2026."
+                  style={{
+                    width: '100%',
+                    padding: '1rem',
+                    borderRadius: '16px',
+                    background: 'rgba(7, 21, 46, 0.75)',
+                    border: '1px solid rgba(255, 255, 255, 0.2)',
+                    color: '#ffffff',
+                    fontSize: '0.95rem',
+                    fontFamily: 'inherit',
+                    outline: 'none',
+                    resize: 'vertical',
+                    boxShadow: 'inset 0 2px 4px rgba(0,0,0,0.3)',
+                    marginBottom: '0.8rem'
+                  }}
+                />
+
+                <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={handleProcessSms}
+                    style={{
+                      flex: '2 1 200px',
+                      padding: '0.85rem',
+                      borderRadius: '12px',
+                      background: 'linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%)',
+                      color: '#ffffff',
+                      fontSize: '0.92rem',
+                      fontWeight: 700,
+                      border: '1px solid rgba(255, 255, 255, 0.25)',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '0.5rem'
+                    }}
+                  >
+                    <span>⚡ Process SMS</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleClearSms}
+                    style={{
+                      flex: '1 1 100px',
+                      padding: '0.85rem',
+                      borderRadius: '12px',
+                      background: 'rgba(255, 255, 255, 0.09)',
+                      color: '#e2e8f0',
+                      fontSize: '0.88rem',
+                      fontWeight: 600,
+                      border: '1px solid rgba(255,255,255,0.18)',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    ✕ Clear
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleDemoSms('salary')}
+                    title="Fill the box with a sample salary credit SMS"
+                    style={{
+                      flex: '1 1 150px',
+                      padding: '0.85rem',
+                      borderRadius: '12px',
+                      background: 'rgba(16, 185, 129, 0.15)',
+                      color: '#6ee7b7',
+                      fontSize: '0.85rem',
+                      fontWeight: 700,
+                      border: '1px solid rgba(16, 185, 129, 0.35)',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    💼 Demo SMS (Salary)
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleDemoSms('expense')}
+                    title="Fill the box with a sample expense debit SMS"
+                    style={{
+                      flex: '1 1 150px',
+                      padding: '0.85rem',
+                      borderRadius: '12px',
+                      background: 'rgba(244, 63, 94, 0.12)',
+                      color: '#fca5a5',
+                      fontSize: '0.85rem',
+                      fontWeight: 700,
+                      border: '1px solid rgba(244, 63, 94, 0.35)',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    🛍 Demo SMS (Expense)
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* SUB-TAB 2: Sample Bank SMS (loads for review, never auto-saves) */}
             {activeSmsSubTab === 'simulator' && (
               <div style={{ marginBottom: '1.75rem' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
                   <div style={{ fontSize: '0.82rem', fontWeight: 800, color: '#e2e8f0', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                    Tap Any Bank Alert to Automatically Log Transaction:
+                    Tap a Sample SMS to Load It for Review:
                   </div>
                   <span style={{ fontSize: '0.76rem', color: '#94a3b8' }}>
-                    Triggers notification chime & auto-saves to ledger
+                    Nothing is saved until you confirm
                   </span>
                 </div>
 
@@ -1027,7 +1059,7 @@ export default function AddExpense() {
                     <button
                       key={idx}
                       type="button"
-                      onClick={() => processIncomingBankNotification(sample.sms, sample.sender, sample.bank)}
+                      onClick={() => loadSmsForReview(sample.sms, sample.sender, `Sample SMS (${sample.bank})`)}
                       style={{
                         background: 'rgba(255, 255, 255, 0.05)',
                         border: '1px solid rgba(255, 255, 255, 0.12)',
@@ -1082,56 +1114,7 @@ export default function AddExpense() {
               </div>
             )}
 
-            {/* SUB-TAB 2: Hands-Free Auto-Stream Mode */}
-            {activeSmsSubTab === 'stream' && (
-              <div style={{
-                background: 'rgba(8, 22, 48, 0.8)',
-                borderRadius: '18px',
-                border: '1px solid rgba(56, 189, 248, 0.3)',
-                padding: '1.5rem',
-                marginBottom: '1.75rem',
-                textAlign: 'center'
-              }}>
-                <div style={{ fontSize: '2.5rem', marginBottom: '0.6rem' }}>
-                  {isStreaming ? '📡' : '🔄'}
-                </div>
-                <h3 style={{ fontSize: '1.15rem', fontWeight: 800, margin: '0 0 0.4rem 0', color: '#ffffff' }}>
-                  {isStreaming ? 'Hands-Free Bank Notification Stream Running' : 'Hands-Free Automated Bank Inflow'}
-                </h3>
-                <p style={{ fontSize: '0.86rem', color: '#93c5fd', maxWidth: '520px', margin: '0 auto 1.25rem auto', lineHeight: 1.5 }}>
-                  {isStreaming
-                    ? `Live daemon active! Automatically simulating incoming bank notifications every 8.5 seconds. Transactions logged: ${streamCount}. Watch your ledger and balance counters live update!`
-                    : 'Start the live automated simulator to watch bank notifications arrive automatically at intervals with audio chimes and live ledger updates.'}
-                </p>
-
-                <div style={{ display: 'flex', justifyContent: 'center', gap: '0.8rem' }}>
-                  <button
-                    type="button"
-                    onClick={toggleAutoStream}
-                    style={{
-                      padding: '0.75rem 1.8rem',
-                      borderRadius: '12px',
-                      background: isStreaming
-                        ? 'linear-gradient(135deg, #ef4444 0%, #dc2626 100%)'
-                        : 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
-                      color: '#ffffff',
-                      fontSize: '0.92rem',
-                      fontWeight: 700,
-                      border: '1px solid rgba(255,255,255,0.25)',
-                      boxShadow: isStreaming ? '0 6px 20px rgba(239, 68, 68, 0.4)' : '0 6px 20px rgba(16, 185, 129, 0.4)',
-                      cursor: 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '0.5rem'
-                    }}
-                  >
-                    <span>{isStreaming ? '⏹️ Stop Auto-Stream' : '▶️ Start Live Auto-Stream (Demo)'}</span>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* SUB-TAB 3: Smart Clipboard Auto-Detector */}
+            {/* SUB-TAB 3: Clipboard (loads for review, never auto-saves) */}
             {activeSmsSubTab === 'clipboard' && (
               <div style={{
                 background: 'rgba(8, 22, 48, 0.8)',
@@ -1144,10 +1127,10 @@ export default function AddExpense() {
                   <span style={{ fontSize: '1.4rem' }}>📋</span>
                   <div>
                     <h3 style={{ fontSize: '1.05rem', fontWeight: 800, margin: 0, color: '#ffffff' }}>
-                      Clipboard Bank SMS Auto-Detector
+                      Load a Bank SMS from the Clipboard
                     </h3>
                     <div style={{ fontSize: '0.8rem', color: '#93c5fd' }}>
-                      Copy any bank SMS on your phone or desktop and this tool will automatically extract and log it
+                      Copy a bank SMS, then load it here. The details are extracted for your review; nothing is saved until you confirm
                     </div>
                   </div>
                 </div>
@@ -1165,10 +1148,10 @@ export default function AddExpense() {
                 }}>
                   <div>
                     <div style={{ fontSize: '0.86rem', fontWeight: 700, color: '#f8fafc' }}>
-                      Auto-Scan When Window Regains Focus
+                      Check Clipboard When You Return to This Tab
                     </div>
                     <div style={{ fontSize: '0.76rem', color: '#94a3b8' }}>
-                      Automatically reads bank SMS when switching back from banking app or WhatsApp
+                      When you switch back to this tab, a copied bank SMS is loaded for review (not saved)
                     </div>
                   </div>
 
@@ -1186,7 +1169,7 @@ export default function AddExpense() {
                       cursor: 'pointer'
                     }}
                   >
-                    {clipboardAutoDetect ? '🟢 Auto-Focus Sniffer: ON' : '⚪ Auto-Focus Sniffer: OFF'}
+                    {clipboardAutoDetect ? '🟢 Check on Return: ON' : '⚪ Check on Return: OFF'}
                   </button>
                 </div>
 
@@ -1210,238 +1193,53 @@ export default function AddExpense() {
                     boxShadow: '0 6px 20px rgba(37, 99, 235, 0.35)'
                   }}
                 >
-                  <span>📋 Scan Clipboard Now for Bank SMS</span>
+                  <span>📋 Load SMS from Clipboard Now</span>
                 </button>
               </div>
             )}
 
-            {/* SUB-TAB 4: Android Mobile Phone SMS Webhook Integration */}
-            {activeSmsSubTab === 'webhook' && (
-              <div style={{
-                background: 'rgba(8, 22, 48, 0.85)',
-                borderRadius: '18px',
-                border: '1px solid rgba(56, 189, 248, 0.35)',
-                padding: '1.5rem',
-                marginBottom: '1.75rem'
-              }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', marginBottom: '0.8rem' }}>
-                  <span style={{ fontSize: '1.5rem' }}>📱</span>
-                  <div>
-                    <h3 style={{ fontSize: '1.1rem', fontWeight: 800, margin: 0, color: '#ffffff' }}>
-                      Connect Your Actual Android Phone (SMS Auto-Sync)
-                    </h3>
-                    <div style={{ fontSize: '0.8rem', color: '#93c5fd' }}>
-                      Forward incoming bank SMS messages from your real phone straight into Smart Expenses
-                    </div>
-                  </div>
-                </div>
-
-                {/* Webhook URL Box */}
-                <div style={{ marginBottom: '1.25rem' }}>
-                  <div style={{ fontSize: '0.76rem', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', marginBottom: '0.4rem' }}>
-                    Your Personal Bank SMS Webhook URL:
-                  </div>
-                  <div style={{
-                    display: 'flex',
-                    background: 'rgba(7, 21, 46, 0.95)',
-                    borderRadius: '12px',
-                    border: '1px solid rgba(56, 189, 248, 0.3)',
-                    padding: '0.4rem 0.6rem 0.4rem 1rem',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '0.8rem'
-                  }}>
-                    <code style={{ fontSize: '0.88rem', color: '#38bdf8', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {webhookUrl}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={handleCopyWebhookUrl}
-                      style={{
-                        padding: '0.45rem 0.85rem',
-                        borderRadius: '8px',
-                        background: webhookCopied ? '#10b981' : 'rgba(56, 189, 248, 0.2)',
-                        border: '1px solid rgba(56, 189, 248, 0.4)',
-                        color: '#ffffff',
-                        fontSize: '0.78rem',
-                        fontWeight: 700,
-                        cursor: 'pointer',
-                        whiteSpace: 'nowrap'
-                      }}
-                    >
-                      {webhookCopied ? '✓ Copied!' : 'Copy URL'}
-                    </button>
-                  </div>
-                </div>
-
-                {/* 3 Step Setup Guide */}
-                <div style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-                  gap: '0.75rem',
-                  marginBottom: '1.25rem'
-                }}>
-                  <div style={{ background: 'rgba(255, 255, 255, 0.04)', padding: '0.85rem', borderRadius: '12px' }}>
-                    <div style={{ fontSize: '0.78rem', fontWeight: 800, color: '#38bdf8', marginBottom: '0.2rem' }}>
-                      STEP 1: Install App
-                    </div>
-                    <div style={{ fontSize: '0.8rem', color: '#cbd5e1' }}>
-                      Install free <strong>SMS Forwarder</strong> or <strong>MacroDroid</strong> from Google Play Store on your Android phone.
-                    </div>
-                  </div>
-
-                  <div style={{ background: 'rgba(255, 255, 255, 0.04)', padding: '0.85rem', borderRadius: '12px' }}>
-                    <div style={{ fontSize: '0.78rem', fontWeight: 800, color: '#38bdf8', marginBottom: '0.2rem' }}>
-                      STEP 2: Filter Bank Senders
-                    </div>
-                    <div style={{ fontSize: '0.8rem', color: '#cbd5e1' }}>
-                      Set filter rule for sender containing: <code>SBI</code>, <code>ICICI</code>, <code>AXIS</code>, <code>KOTAK</code>.
-                    </div>
-                  </div>
-
-                  <div style={{ background: 'rgba(255, 255, 255, 0.04)', padding: '0.85rem', borderRadius: '12px' }}>
-                    <div style={{ fontSize: '0.78rem', fontWeight: 800, color: '#38bdf8', marginBottom: '0.2rem' }}>
-                      STEP 3: Set Webhook POST
-                    </div>
-                    <div style={{ fontSize: '0.8rem', color: '#cbd5e1' }}>
-                      Set target to the webhook URL above with JSON payload: <code>{`{"sender": "%from", "message": "%body"}`}</code>.
-                    </div>
-                  </div>
-                </div>
-
-                {/* Test Webhook Button */}
-                <div style={{ display: 'flex', gap: '0.8rem', alignItems: 'center' }}>
-                  <button
-                    type="button"
-                    onClick={handleTestWebhook}
-                    style={{
-                      flex: 1,
-                      padding: '0.75rem 1.2rem',
-                      borderRadius: '12px',
-                      background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
-                      color: '#ffffff',
-                      fontSize: '0.88rem',
-                      fontWeight: 700,
-                      border: '1px solid rgba(255, 255, 255, 0.25)',
-                      cursor: 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: '0.5rem'
-                    }}
-                  >
-                    <span>{webhookTestStatus === 'testing' ? '⏳ Transmitting Test Webhook...' : '📡 Send Test Phone Webhook Inflow'}</span>
-                  </button>
-
-                  <div style={{ fontSize: '0.78rem', color: '#86efac', fontWeight: 600 }}>
-                    🟢 Background Poller: Synced
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* SUB-TAB 5: Custom Bank SMS Input */}
-            {activeSmsSubTab === 'custom' && (
-              <div style={{ marginBottom: '1.75rem' }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.5rem' }}>
-                  <label style={{ fontSize: '0.92rem', fontWeight: 700, color: '#e2e8f0' }}>
-                    Paste Custom Bank SMS or UPI Notification Alert:
-                  </label>
-                  <span style={{ fontSize: '0.78rem', color: '#93c5fd' }}>
-                    Supports SBI, ICICI, Axis, Kotak, PhonePe, GPay, Paytm, etc.
-                  </span>
-                </div>
-                <textarea
-                  rows={3}
-                  value={smsInput}
-                  onChange={(e) => handleSmsChange(e.target.value)}
-                  placeholder="e.g. Dear SBI Customer, A/c *4028 debited by Rs 540.00 on 23-Oct-26 info UPI-SWIGGY. Avl Bal: Rs 38,420."
-                  style={{
-                    width: '100%',
-                    padding: '1rem',
-                    borderRadius: '16px',
-                    background: 'rgba(7, 21, 46, 0.75)',
-                    border: '1px solid rgba(255, 255, 255, 0.2)',
-                    color: '#ffffff',
-                    fontSize: '0.95rem',
-                    fontFamily: 'inherit',
-                    outline: 'none',
-                    resize: 'vertical',
-                    boxShadow: 'inset 0 2px 4px rgba(0,0,0,0.3)',
-                    marginBottom: '0.8rem'
-                  }}
-                />
-
-                <button
-                  type="button"
-                  onClick={() => processIncomingBankNotification(smsInput, '', 'Custom Bank SMS Input')}
-                  style={{
-                    width: '100%',
-                    padding: '0.85rem',
-                    borderRadius: '12px',
-                    background: 'linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%)',
-                    color: '#ffffff',
-                    fontSize: '0.92rem',
-                    fontWeight: 700,
-                    border: '1px solid rgba(255, 255, 255, 0.25)',
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '0.5rem'
-                  }}
-                >
-                  <span>⚡ Auto-Parse & Log Immediately to Ledger</span>
-                </button>
-              </div>
-            )}
-
-            {/* 3. Live Real-Time Extraction Preview Card */}
+            {/* 3. Extracted Details Preview: review, edit, then confirm */}
             {parsedSmsResult && (
               <div style={{
-                background: parsedSmsResult.success ? 'rgba(8, 22, 48, 0.85)' : 'rgba(30, 20, 30, 0.6)',
+                background: smsDraft ? 'rgba(8, 22, 48, 0.85)' : 'rgba(30, 20, 30, 0.6)',
                 borderRadius: '20px',
-                border: `1px solid ${parsedSmsResult.success ? 'rgba(56, 189, 248, 0.35)' : 'rgba(244, 63, 94, 0.4)'}`,
+                border: `1px solid ${smsDraft ? 'rgba(56, 189, 248, 0.35)' : 'rgba(244, 63, 94, 0.4)'}`,
                 padding: '1.5rem',
                 marginBottom: '1.75rem',
                 position: 'relative',
                 boxShadow: '0 12px 35px rgba(0,0,0,0.35)'
               }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.1rem', flexWrap: 'wrap', gap: '0.5rem' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                    <span style={{ fontSize: '1.3rem' }}>{parsedSmsResult.bankIcon || (parsedSmsResult.isIncome ? '💰' : '⚡')}</span>
+                    <span style={{ fontSize: '1.3rem' }}>{parsedSmsResult.bankIcon || '🏦'}</span>
                     <div>
                       <h3 style={{ fontSize: '1.1rem', fontWeight: 800, margin: 0, color: '#ffffff' }}>
-                        {parsedSmsResult.bankName || 'Bank Alert'}
+                        Extracted Transaction Details
                       </h3>
                       <div style={{ fontSize: '0.74rem', color: '#94a3b8' }}>
-                        {lastAutoProcessed?.source || 'Latest Auto-Captured Transaction'}
+                        {parsedSmsResult.bankName} • Source: {smsSource || 'Pasted SMS'}
                       </div>
                     </div>
                   </div>
 
                   <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
-                    {parsedSmsResult.success && (
+                    {smsDraft && (
                       <span style={{
                         fontSize: '0.75rem',
                         fontWeight: 700,
                         padding: '0.25rem 0.7rem',
                         borderRadius: '9999px',
-                        background: 'rgba(16, 185, 129, 0.25)',
-                        color: '#6ee7b7',
-                        border: '1px solid rgba(16, 185, 129, 0.35)'
+                        background: 'rgba(251, 191, 36, 0.18)',
+                        color: '#fcd34d',
+                        border: '1px solid rgba(251, 191, 36, 0.35)'
                       }}>
-                        ⚡ Auto-Processed ({parsedSmsResult.confidence || 98}% Match)
+                        Not saved yet: review below
                       </span>
                     )}
 
                     <button
                       type="button"
-                      onClick={() => {
-                        setParsedSmsResult(null);
-                        setLastAutoProcessed(null);
-                        setSmsInput('');
-                      }}
+                      onClick={resetSmsReview}
                       style={{
                         background: 'rgba(255, 255, 255, 0.1)',
                         border: '1px solid rgba(255, 255, 255, 0.2)',
@@ -1450,78 +1248,164 @@ export default function AddExpense() {
                         padding: '0.25rem 0.65rem',
                         fontSize: '0.75rem',
                         fontWeight: 600,
-                        cursor: 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '0.25rem'
+                        cursor: 'pointer'
                       }}
-                      title="Dismiss this card"
+                      title="Discard these extracted details"
                     >
                       ✕ Dismiss
                     </button>
                   </div>
                 </div>
 
-                {parsedSmsResult.success ? (
+                {/* Problems found while reading the SMS */}
+                {parsedSmsResult.errors.length > 0 && (
+                  <div style={{
+                    background: 'rgba(244, 63, 94, 0.12)',
+                    border: '1px solid rgba(244, 63, 94, 0.35)',
+                    borderRadius: '12px',
+                    padding: '0.75rem 1rem',
+                    marginBottom: '1rem',
+                    color: '#fca5a5',
+                    fontSize: '0.85rem'
+                  }}>
+                    <div style={{ fontWeight: 800, marginBottom: '0.3rem' }}>
+                      {smsDraft ? '⚠️ Please correct these details before saving:' : '⚠️ This does not look like a bank transaction SMS:'}
+                    </div>
+                    <ul style={{ margin: 0, paddingLeft: '1.2rem', lineHeight: 1.5 }}>
+                      {parsedSmsResult.errors.map((err) => <li key={err}>{err}</li>)}
+                    </ul>
+                  </div>
+                )}
+
+                {parsedSmsResult.warnings.length > 0 && smsDraft && (
+                  <div style={{
+                    background: 'rgba(251, 191, 36, 0.1)',
+                    border: '1px solid rgba(251, 191, 36, 0.3)',
+                    borderRadius: '12px',
+                    padding: '0.75rem 1rem',
+                    marginBottom: '1rem',
+                    color: '#fde68a',
+                    fontSize: '0.85rem'
+                  }}>
+                    <ul style={{ margin: 0, paddingLeft: '1.2rem', lineHeight: 1.5 }}>
+                      {parsedSmsResult.warnings.map((w) => <li key={w}>{w}</li>)}
+                    </ul>
+                  </div>
+                )}
+
+                {smsDraft ? (
                   <div>
+                    {/* Credit / Debit */}
+                    <div style={{ marginBottom: '1rem' }}>
+                      <div style={smsLabelStyle}>Transaction Type</div>
+                      <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                        {[
+                          { key: 'credit', label: '＋ Credit (money in)', on: 'rgba(16, 185, 129, 0.25)', border: 'rgba(16, 185, 129, 0.6)', color: '#6ee7b7' },
+                          { key: 'debit', label: '－ Debit (money out)', on: 'rgba(244, 63, 94, 0.22)', border: 'rgba(244, 63, 94, 0.6)', color: '#fca5a5' }
+                        ].map((opt) => (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            onClick={() => updateSmsDraft('type', opt.key)}
+                            aria-pressed={smsDraft.type === opt.key}
+                            style={{
+                              flex: '1 1 160px',
+                              padding: '0.6rem 0.9rem',
+                              borderRadius: '10px',
+                              background: smsDraft.type === opt.key ? opt.on : 'rgba(255, 255, 255, 0.05)',
+                              border: `1px solid ${smsDraft.type === opt.key ? opt.border : 'rgba(255, 255, 255, 0.15)'}`,
+                              color: smsDraft.type === opt.key ? opt.color : '#94a3b8',
+                              fontSize: '0.88rem',
+                              fontWeight: 700,
+                              cursor: 'pointer'
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
                     <div style={{
                       display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
                       gap: '1rem',
-                      marginBottom: '1.4rem'
+                      marginBottom: '1.2rem'
                     }}>
-                      {/* Amount */}
-                      <div style={{ background: 'rgba(255, 255, 255, 0.05)', padding: '0.9rem', borderRadius: '14px' }}>
-                        <div style={{ fontSize: '0.74rem', color: '#94a3b8', textTransform: 'uppercase', fontWeight: 700 }}>
-                          Amount ({parsedSmsResult.isIncome ? 'Credit' : 'Debit'})
-                        </div>
-                        <div style={{
-                          fontSize: '1.4rem',
-                          fontWeight: 800,
-                          color: parsedSmsResult.isIncome ? '#34d399' : '#f43f5e',
-                          marginTop: '0.2rem'
-                        }}>
-                          {parsedSmsResult.isIncome ? '+' : '-'}₹{parsedSmsResult.amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                      <div>
+                        <label htmlFor="sms-amount" style={smsLabelStyle}>Amount (₹)</label>
+                        <input
+                          id="sms-amount"
+                          type="number"
+                          min="0.01"
+                          step="0.01"
+                          value={smsDraft.amount}
+                          onChange={(e) => updateSmsDraft('amount', e.target.value)}
+                          style={{ ...smsFieldStyle, fontSize: '1.1rem', fontWeight: 800, color: smsDraft.type === 'credit' ? '#34d399' : '#f87171' }}
+                        />
+                      </div>
+
+                      <div>
+                        <label htmlFor="sms-merchant" style={smsLabelStyle}>Description / Merchant</label>
+                        <input
+                          id="sms-merchant"
+                          type="text"
+                          maxLength={60}
+                          value={smsDraft.merchant}
+                          onChange={(e) => updateSmsDraft('merchant', e.target.value)}
+                          style={smsFieldStyle}
+                        />
+                      </div>
+
+                      <div>
+                        <label htmlFor="sms-date" style={smsLabelStyle}>Transaction Date</label>
+                        <input
+                          id="sms-date"
+                          type="date"
+                          max={toLocalISODate(new Date())}
+                          value={smsDraft.date}
+                          onChange={(e) => updateSmsDraft('date', e.target.value)}
+                          style={smsFieldStyle}
+                        />
+                      </div>
+
+                      <div>
+                        <label htmlFor="sms-category" style={smsLabelStyle}>Category</label>
+                        <select
+                          id="sms-category"
+                          value={smsDraft.category}
+                          onChange={(e) => updateSmsDraft('category', e.target.value)}
+                          style={smsFieldStyle}
+                        >
+                          {(smsDraft.type === 'credit' ? incomeCategories : expenseCategories).map((c) => (
+                            <option key={c.label} value={c.label} style={{ color: '#0f172a' }}>
+                              {c.icon} {c.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <div style={smsLabelStyle}>Account Reference</div>
+                        <div style={{ ...smsFieldStyle, color: '#cbd5e1', background: 'rgba(255, 255, 255, 0.04)' }}>
+                          {parsedSmsResult.accountRef ? `A/c ${parsedSmsResult.accountRef} (masked)` : 'Not found in SMS'}
                         </div>
                       </div>
 
-                      {/* Merchant */}
-                      <div style={{ background: 'rgba(255, 255, 255, 0.05)', padding: '0.9rem', borderRadius: '14px' }}>
-                        <div style={{ fontSize: '0.74rem', color: '#94a3b8', textTransform: 'uppercase', fontWeight: 700 }}>
-                          Merchant / Payee
-                        </div>
-                        <div style={{ fontSize: '1.1rem', fontWeight: 700, color: '#ffffff', marginTop: '0.2rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                          {parsedSmsResult.merchant}
-                        </div>
-                      </div>
-
-                      {/* Category */}
-                      <div style={{ background: 'rgba(255, 255, 255, 0.05)', padding: '0.9rem', borderRadius: '14px' }}>
-                        <div style={{ fontSize: '0.74rem', color: '#94a3b8', textTransform: 'uppercase', fontWeight: 700 }}>
-                          Auto-Category
-                        </div>
-                        <div style={{ fontSize: '0.98rem', fontWeight: 700, color: '#38bdf8', marginTop: '0.2rem' }}>
-                          🏷️ {parsedSmsResult.category}
-                        </div>
-                      </div>
-
-                      {/* Payment Method */}
-                      <div style={{ background: 'rgba(255, 255, 255, 0.05)', padding: '0.9rem', borderRadius: '14px' }}>
-                        <div style={{ fontSize: '0.74rem', color: '#94a3b8', textTransform: 'uppercase', fontWeight: 700 }}>
-                          Payment Method
-                        </div>
-                        <div style={{ fontSize: '0.85rem', fontWeight: 600, color: '#cbd5e1', marginTop: '0.2rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                          💳 {parsedSmsResult.method}
+                      <div>
+                        <div style={smsLabelStyle}>Payment Method</div>
+                        <div style={{ ...smsFieldStyle, color: '#cbd5e1', background: 'rgba(255, 255, 255, 0.04)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {parsedSmsResult.method}
+                          {parsedSmsResult.refNumber ? ` • Ref ${parsedSmsResult.refNumber}` : ''}
                         </div>
                       </div>
                     </div>
 
-                    {/* Action Buttons */}
-                    <div style={{ display: 'flex', gap: '0.8rem', flexWrap: 'wrap' }}>
-                      {!autoSaveEnabled && (
+                    {!smsConfirm ? (
+                      <div style={{ display: 'flex', gap: '0.8rem', flexWrap: 'wrap' }}>
                         <button
                           type="button"
-                          onClick={handleSaveSmsTransaction}
+                          onClick={handleRequestSmsSave}
                           style={{
                             flex: 1,
                             minWidth: '220px',
@@ -1533,90 +1417,113 @@ export default function AddExpense() {
                             fontWeight: 700,
                             border: '1px solid rgba(255,255,255,0.25)',
                             boxShadow: '0 6px 20px rgba(37, 99, 235, 0.4)',
-                            cursor: 'pointer',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            gap: '0.5rem'
+                            cursor: 'pointer'
                           }}
                         >
-                          <span>⚡ Approve & Save to Ledger</span>
+                          ✓ Confirm & Save
                         </button>
-                      )}
 
-                      <Link
-                        to="/dashboard/history"
+                        <button
+                          type="button"
+                          onClick={handleClearSms}
+                          style={{
+                            padding: '0.85rem 1.4rem',
+                            borderRadius: '12px',
+                            background: 'rgba(244, 63, 94, 0.15)',
+                            color: '#fca5a5',
+                            fontSize: '0.88rem',
+                            fontWeight: 600,
+                            border: '1px solid rgba(244, 63, 94, 0.35)',
+                            cursor: 'pointer'
+                          }}
+                        >
+                          ✕ Clear
+                        </button>
+                      </div>
+                    ) : (
+                      /* Confirmation step */
+                      <div
+                        role="alertdialog"
+                        aria-label="Confirm saving this transaction"
                         style={{
-                          flex: autoSaveEnabled ? 1 : 'none',
-                          padding: '0.85rem 1.4rem',
-                          borderRadius: '12px',
-                          background: autoSaveEnabled ? 'linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%)' : 'rgba(255, 255, 255, 0.09)',
-                          color: '#ffffff',
-                          fontSize: '0.92rem',
-                          fontWeight: 700,
-                          textDecoration: 'none',
-                          border: '1px solid rgba(255,255,255,0.2)',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          gap: '0.4rem',
-                          boxShadow: autoSaveEnabled ? '0 6px 20px rgba(37, 99, 235, 0.35)' : 'none'
+                          background: 'rgba(37, 99, 235, 0.14)',
+                          border: '1px solid rgba(56, 189, 248, 0.45)',
+                          borderRadius: '16px',
+                          padding: '1.1rem 1.25rem'
                         }}
                       >
-                        <span>📖 View Full Ledger History &rarr;</span>
-                      </Link>
+                        <div style={{ fontSize: '1rem', fontWeight: 800, color: '#ffffff', marginBottom: '0.35rem' }}>
+                          Save this {smsConfirm.candidate.isIncome ? 'credit' : 'debit'} of{' '}
+                          <span style={{ color: smsConfirm.candidate.isIncome ? '#34d399' : '#f87171' }}>
+                            {smsConfirm.candidate.isIncome ? '+' : '-'}₹{formatINR(smsConfirm.candidate.amount)}
+                          </span>
+                          ?
+                        </div>
+                        <div style={{ fontSize: '0.85rem', color: '#cbd5e1', marginBottom: '0.35rem' }}>
+                          {smsConfirm.candidate.merchant} • {smsConfirm.candidate.category} • {smsConfirm.candidate.date}
+                        </div>
+                        <div style={{ fontSize: '0.88rem', color: '#e2e8f0', marginBottom: '0.75rem' }}>
+                          Wallet balance: ₹{formatINR(smsConfirm.balanceBefore)} &rarr;{' '}
+                          <strong style={{ color: smsConfirm.candidate.isIncome ? '#34d399' : '#f87171' }}>
+                            {smsConfirm.balanceAfter < 0 ? '-' : ''}₹{formatINR(smsConfirm.balanceAfter)}
+                          </strong>
+                        </div>
 
-                      <button
-                        type="button"
-                        onClick={() => transferToManualForm(parsedSmsResult, true)}
-                        style={{
-                          padding: '0.85rem 1.4rem',
-                          borderRadius: '12px',
-                          background: 'rgba(255, 255, 255, 0.09)',
-                          color: '#e2e8f0',
-                          fontSize: '0.88rem',
-                          fontWeight: 600,
-                          border: '1px solid rgba(255,255,255,0.18)',
-                          cursor: 'pointer'
-                        }}
-                      >
-                        ✏️ Edit in Form
-                      </button>
+                        {smsConfirm.duplicate?.kind === 'similar' && (
+                          <div style={{ fontSize: '0.84rem', color: '#fde68a', marginBottom: '0.75rem' }}>
+                            ⚠️ A transaction with the same type, amount, date and description already exists
+                            ("{smsConfirm.duplicate.match.merchant || smsConfirm.duplicate.match.name}"). Save only if this is a separate transaction.
+                          </div>
+                        )}
 
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (lastAutoProcessed?.txId) {
-                            handleUndoTransaction(lastAutoProcessed.txId);
-                          }
-                          setParsedSmsResult(null);
-                          setLastAutoProcessed(null);
-                          setSmsInput('');
-                        }}
-                        style={{
-                          padding: '0.85rem 1.4rem',
-                          borderRadius: '12px',
-                          background: 'rgba(244, 63, 94, 0.15)',
-                          color: '#fca5a5',
-                          fontSize: '0.88rem',
-                          fontWeight: 600,
-                          border: '1px solid rgba(244, 63, 94, 0.35)',
-                          cursor: 'pointer'
-                        }}
-                      >
-                        ✕ Dismiss Card
-                      </button>
-                    </div>
+                        <div style={{ display: 'flex', gap: '0.7rem', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            onClick={handleConfirmSmsSave}
+                            style={{
+                              flex: 1,
+                              minWidth: '200px',
+                              padding: '0.8rem 1.4rem',
+                              borderRadius: '12px',
+                              background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
+                              color: '#ffffff',
+                              fontSize: '0.95rem',
+                              fontWeight: 800,
+                              border: '1px solid rgba(255,255,255,0.25)',
+                              cursor: 'pointer'
+                            }}
+                          >
+                            {smsConfirm.duplicate?.kind === 'similar' ? 'Save Anyway' : 'Yes, Save to Wallet'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSmsConfirm(null)}
+                            style={{
+                              padding: '0.8rem 1.4rem',
+                              borderRadius: '12px',
+                              background: 'rgba(255, 255, 255, 0.09)',
+                              color: '#e2e8f0',
+                              fontSize: '0.88rem',
+                              fontWeight: 600,
+                              border: '1px solid rgba(255,255,255,0.18)',
+                              cursor: 'pointer'
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div style={{ color: '#fca5a5', fontSize: '0.9rem' }}>
-                    Could not identify amount or merchant format. Paste a standard bank SMS or try a 1-click sample above.
+                    Paste an SMS that says an amount was credited to or debited from your account, or click a Demo SMS button.
                   </div>
                 )}
               </div>
             )}
 
-            {/* 4. Live Auto-Captured Bank Messages Audit Feed */}
+            {/* 4. Recently Saved Bank SMS (each one confirmed by the user) */}
             {auditLog.length > 0 && (
               <div style={{
                 background: 'rgba(7, 21, 46, 0.7)',
@@ -1629,7 +1536,7 @@ export default function AddExpense() {
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                     <span style={{ fontSize: '1.1rem' }}>📜</span>
                     <h4 style={{ fontSize: '0.95rem', fontWeight: 800, margin: 0, color: '#f8fafc' }}>
-                      Recent Auto-Captured Bank Messages ({auditLog.length})
+                      Recently Saved Bank SMS ({auditLog.length})
                     </h4>
                   </div>
 
@@ -1687,7 +1594,7 @@ export default function AddExpense() {
                             {item.isIncome ? '+' : '-'}₹{item.amount?.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                           </div>
                           <div style={{ fontSize: '0.7rem', color: '#6ee7b7', fontWeight: 600 }}>
-                            ⚡ Auto-Saved
+                            ✓ Saved
                           </div>
                         </div>
 

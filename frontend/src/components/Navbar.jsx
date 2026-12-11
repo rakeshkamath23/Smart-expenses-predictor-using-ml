@@ -1,19 +1,24 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { NavLink, Link } from 'react-router-dom';
 import { getBankNotificationAuditLog } from '../utils/transactionStore';
+import { getStoredUser, getInitials } from '../utils/userStore';
 
 export default function Navbar() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [showNotifications, setShowNotifications] = useState(false);
   const [recentAudit, setRecentAudit] = useState(() => getBankNotificationAuditLog());
   const notifDropdownRef = useRef(null);
+  const [user, setUser] = useState(() => getStoredUser());
 
   useEffect(() => {
     const updateAudit = () => {
       setRecentAudit(getBankNotificationAuditLog());
     };
+    const updateUser = () => setUser(getStoredUser());
+
     window.addEventListener('smart_expenses_bank_audit_updated', updateAudit);
     window.addEventListener('smart_expenses_transactions_updated', updateAudit);
+    window.addEventListener('smart_expenses_user_updated', updateUser);
 
     const handleClickOutside = (e) => {
       if (notifDropdownRef.current && !notifDropdownRef.current.contains(e.target)) {
@@ -25,6 +30,7 @@ export default function Navbar() {
     return () => {
       window.removeEventListener('smart_expenses_bank_audit_updated', updateAudit);
       window.removeEventListener('smart_expenses_transactions_updated', updateAudit);
+      window.removeEventListener('smart_expenses_user_updated', updateUser);
       document.removeEventListener('mousedown', handleClickOutside);
     };
   }, []);
@@ -213,7 +219,7 @@ export default function Navbar() {
                     color: '#6ee7b7',
                     border: '1px solid rgba(16, 185, 129, 0.35)'
                   }}>
-                    🟢 Live Listener
+                    🟢 Confirmed Alerts
                   </span>
                 </div>
 
@@ -223,7 +229,7 @@ export default function Navbar() {
                       <div style={{ fontSize: '1.5rem', marginBottom: '0.3rem' }}>📬</div>
                       No bank alerts captured yet.
                       <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: '0.2rem' }}>
-                        Notifications arrive automatically via bank SMS, clipboard or webhook.
+                        Paste a bank SMS on Add Expense to review and save it.
                       </div>
                     </div>
                   ) : (
@@ -255,7 +261,7 @@ export default function Navbar() {
                           color: item.isIncome ? '#34d399' : '#f43f5e',
                           whiteSpace: 'nowrap'
                         }}>
-                          {item.isIncome ? '+' : '-'}₹{item.amount?.toLocaleString('en-IN')}
+                          {item.isIncome ? '+' : '-'}₹{Math.abs(Number(item.amount) || 0).toLocaleString('en-IN')}
                         </div>
                       </div>
                     ))
@@ -273,7 +279,7 @@ export default function Navbar() {
                       fontWeight: 700
                     }}
                   >
-                    Manage Auto-Listener &rarr;
+                    Open Bank SMS &rarr;
                   </Link>
 
                   <Link
@@ -307,7 +313,7 @@ export default function Navbar() {
                 fontWeight: 700,
                 cursor: 'pointer'
               }}>
-                RK
+                {getInitials(user.username || '')}
               </div>
             </Link>
           </div>

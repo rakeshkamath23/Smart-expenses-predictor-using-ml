@@ -1,6 +1,16 @@
 import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { getStoredTransactions } from '../../utils/transactionStore';
+import { sortByDateDesc } from '../../utils/walletBalance';
+
+// Where a transaction came from (older records have no explicit source field)
+function getTransactionSource(tx) {
+  if (tx.source) return tx.source;
+  if (tx.time === 'Manual Entry') return 'Manual Entry';
+  if (typeof tx.time === 'string' && tx.time.includes('Receipt OCR')) return 'Receipt OCR';
+  if (typeof tx.time === 'string' && tx.time.startsWith('Auto (')) return 'Bank SMS';
+  return 'Sample Data';
+}
 
 export default function ExpenseHistory() {
   const [filterCategory, setFilterCategory] = useState('All');
@@ -12,14 +22,24 @@ export default function ExpenseHistory() {
       setExpenses(getStoredTransactions());
     };
     window.addEventListener('smart_expenses_transactions_updated', handleUpdate);
-    return () => window.removeEventListener('smart_expenses_transactions_updated', handleUpdate);
+    window.addEventListener('storage', handleUpdate);
+    return () => {
+      window.removeEventListener('smart_expenses_transactions_updated', handleUpdate);
+      window.removeEventListener('storage', handleUpdate);
+    };
   }, []);
 
-  const filteredExpenses = expenses.filter((item) => {
-    const matchCat = filterCategory === 'All' || item.category === filterCategory || item.category.toLowerCase().includes(filterCategory.toLowerCase());
-    const matchSearch = (item.merchant || item.name || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
-                        (item.category || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
-                        (item.notes || '').toLowerCase().includes(searchTerm.toLowerCase());
+  // Category filter options come from the categories actually used in the ledger
+  const categoryOptions = [...new Set(expenses.map((item) => item.category).filter(Boolean))].sort();
+
+  const search = searchTerm.trim().toLowerCase();
+  const filteredExpenses = sortByDateDesc(expenses).filter((item) => {
+    const matchCat = filterCategory === 'All' || item.category === filterCategory;
+    const matchSearch = !search ||
+                        (item.merchant || item.name || '').toLowerCase().includes(search) ||
+                        (item.category || '').toLowerCase().includes(search) ||
+                        (item.notes || '').toLowerCase().includes(search) ||
+                        getTransactionSource(item).toLowerCase().includes(search);
     return matchCat && matchSearch;
   });
 
@@ -36,7 +56,7 @@ export default function ExpenseHistory() {
           Recent Transactions
         </h1>
         <p style={{ color: 'var(--text-royal-muted)', fontSize: '0.95rem' }}>
-          Real-time activity ledger linked to physical smart cards and connected bank feeds.
+          Activity ledger of your manual entries, scanned receipts and confirmed bank SMS.
         </p>
       </div>
 
@@ -66,13 +86,9 @@ export default function ExpenseHistory() {
               style={{ background: '#f1f5f9', border: '1px solid #e2e8f0', width: '100%' }}
             >
               <option value="All">All Categories</option>
-              <option value="Groceries">Groceries</option>
-              <option value="Clothes and Shoes">Clothes and Shoes</option>
-              <option value="Cafes and Restaurants">Cafes and Restaurants</option>
-              <option value="Sport">Sport</option>
-              <option value="Travel">Travel</option>
-              <option value="Software & Design">Software & Design</option>
-              <option value="Merchant Income">Merchant Income</option>
+              {categoryOptions.map((cat) => (
+                <option key={cat} value={cat}>{cat}</option>
+              ))}
             </select>
           </div>
         </div>
@@ -85,6 +101,7 @@ export default function ExpenseHistory() {
                 <th>Merchant</th>
                 <th>Category</th>
                 <th>Payment Source</th>
+                <th>Source</th>
                 <th>Date & Time</th>
                 <th>Amount</th>
                 <th>Status</th>
@@ -125,23 +142,54 @@ export default function ExpenseHistory() {
                     </span>
                   </td>
                   <td style={{ fontSize: '0.85rem', color: '#64748b' }}>{exp.method}</td>
+                  <td>
+                    <span style={{
+                      padding: '0.25rem 0.65rem',
+                      borderRadius: '9999px',
+                      background: getTransactionSource(exp) === 'Bank SMS' ? '#eff6ff' : '#f1f5f9',
+                      color: getTransactionSource(exp) === 'Bank SMS' ? '#1d4ed8' : '#475569',
+                      fontSize: '0.75rem',
+                      fontWeight: 700,
+                      whiteSpace: 'nowrap'
+                    }}>
+                      {getTransactionSource(exp) === 'Bank SMS' ? '✉ ' : ''}{getTransactionSource(exp)}
+                    </span>
+                  </td>
                   <td style={{ fontSize: '0.85rem', color: '#64748b' }}>{exp.date}</td>
                   <td>
                     <span style={{
                       fontWeight: 800,
                       fontSize: '0.98rem',
-                      color: exp.isIncome ? '#16a34a' : '#0f172a'
+                      color: exp.isIncome ? '#16a34a' : '#dc2626'
                     }}>
-                      {exp.isIncome ? '+' : '-'}₹{Math.abs(exp.amount).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                      {exp.isIncome ? '+' : '-'}₹{Math.abs(Number(exp.amount) || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </span>
                   </td>
                   <td>
-                    <span className="badge badge-success" style={{ fontSize: '0.68rem' }}>
-                      Completed
+                    <span style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '0.3rem',
+                      padding: '0.2rem 0.6rem',
+                      borderRadius: '9999px',
+                      fontSize: '0.72rem',
+                      fontWeight: 700,
+                      background: exp.isIncome ? '#dcfce7' : '#fee2e2',
+                      color: exp.isIncome ? '#15803d' : '#b91c1c'
+                    }}>
+                      <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: exp.isIncome ? '#16a34a' : '#dc2626' }} />
+                      {exp.isIncome ? 'Credit' : 'Debit'}
                     </span>
                   </td>
                 </tr>
               ))}
+              {filteredExpenses.length === 0 && (
+                <tr>
+                  <td colSpan={7} style={{ textAlign: 'center', color: '#64748b', padding: '1.5rem' }}>
+                    No transactions match your search or filter.
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>

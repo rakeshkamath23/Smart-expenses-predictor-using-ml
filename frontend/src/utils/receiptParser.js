@@ -5,7 +5,7 @@
  */
 
 import { createWorker } from 'tesseract.js';
-import { inferCategory } from './smsParser';
+import { inferCategory, toLocalISODate, isValidISODate } from './smsParser';
 
 // Sample bill receipts for one-click testing
 export const SAMPLE_RECEIPTS = [
@@ -85,26 +85,125 @@ Payment: CARD TRANS APPROVED`
   }
 ];
 
+const MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+
+// Total keywords, most specific first. The bill's payable total wins over subtotals and over
+// "cash tendered" / "change" lines, which are often larger than the bill itself.
+const TOTAL_KEYWORDS = [
+  /\bgrand\s+total\b/i,
+  /\bnet\s+(?:payable|amount|total)\b/i,
+  /\b(?:amount|balance)\s+(?:due|payable)\b/i,
+  /\btotal\s+(?:amount|payable|due|inr|rs)\b/i,
+  /\b(?<!sub\s?)total\b(?!\s*(?:qty|quantity|items?|savings?|discount|tax))/i,
+  /\bsub\s?total\b/i
+];
+const NON_TOTAL_LINE = /\b(?:cash\s+tendered|tendered|change|cash\s+received|round(?:ing)?\s*off|saved|savings|discount)\b/i;
+const MONEY = /(?:rs\.?|inr|₹)?\s*(\d{1,3}(?:,\d{2,3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/gi;
+
+function lastMoneyOnLine(line) {
+  const values = [...line.matchAll(MONEY)]
+    .map((m) => parseFloat(m[1].replace(/,/g, '')))
+    .filter((v) => Number.isFinite(v) && v > 0);
+  return values.length ? values[values.length - 1] : 0;
+}
+
+function extractTotal(lines) {
+  for (const keyword of TOTAL_KEYWORDS) {
+    // Totals usually sit at the bottom: take the last matching line
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i];
+      if (!keyword.test(line) || NON_TOTAL_LINE.test(line)) continue;
+      const after = line.slice(line.search(keyword));
+      const value = lastMoneyOnLine(after.replace(keyword, ''));
+      if (value > 0) return value;
+    }
+  }
+  // No total keyword: an explicit currency-marked figure, else the largest decimal price
+  const currency = lines
+    .filter((l) => !NON_TOTAL_LINE.test(l))
+    .flatMap((l) => [...l.matchAll(/(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d{1,2})?)/gi)].map((m) => parseFloat(m[1].replace(/,/g, ''))))
+    .filter((v) => Number.isFinite(v) && v > 0);
+  if (currency.length) return Math.max(...currency);
+  const prices = lines
+    .filter((l) => !NON_TOTAL_LINE.test(l))
+    .flatMap((l) => l.match(/\b\d{1,6}\.\d{2}\b/g) || [])
+    .map(Number)
+    .filter((v) => v > 0 && v < 500000);
+  return prices.length ? Math.max(...prices) : 0;
+}
+
+function buildDate(y, m, d) {
+  const year = String(y).length === 2 ? 2000 + Number(y) : Number(y);
+  const iso = `${year}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  return isValidISODate(iso) ? iso : null;
+}
+
+/** Receipt date as YYYY-MM-DD (Indian day-first order), or null when none / invalid */
+function extractReceiptDate(text) {
+  let m = text.match(/\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b/);
+  if (m) {
+    const iso = buildDate(m[1], m[2], m[3]);
+    if (iso) return iso;
+  }
+  m = text.match(/\b(\d{1,2})[-/ ]([A-Za-z]{3})[A-Za-z]*[-/ ,]+(\d{2,4})\b/);
+  if (m && MONTHS[m[2].toLowerCase()]) {
+    const iso = buildDate(m[3], MONTHS[m[2].toLowerCase()], m[1]);
+    if (iso) return iso;
+  }
+  m = text.match(/\b(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})\b/);
+  if (m) {
+    const iso = buildDate(m[3], m[2], m[1]);
+    if (iso) return iso;
+  }
+  return null;
+}
+
+/** Payment method as one of the Add Expense options (linked cards come from the Profile page) */
+function detectMethod(lowerText) {
+  if (/\b(?:upi|gpay|google\s*pay|phonepe|paytm|bhim)\b/.test(lowerText)) {
+    return 'UPI / Digital Wallet (GPay, PhonePe, Paytm)';
+  }
+  if (/\b(?:card|visa|mastercard|rupay|amex)\b/.test(lowerText)) {
+    try {
+      const cards = JSON.parse(localStorage.getItem('smart_expenses_cards') || '[]');
+      const card = Array.isArray(cards) && (cards.find((c) => c.isPrimary) || cards[0]);
+      if (card) return `${card.network || 'Card'} •••• ${card.last4 || '0000'} (${card.cardType || 'Card'})`;
+    } catch {
+      // fall through
+    }
+    return 'VISA •••• 9286 (Smart Debit Card)';
+  }
+  if (/\bcash\b(?!\s*memo)/.test(lowerText)) return 'Cash / In-Hand';
+  if (/\b(?:neft|imps|rtgs|bank\s+transfer)\b/.test(lowerText)) return 'Bank Direct Transfer (NEFT / IMPS)';
+  return 'UPI / Digital Wallet (GPay, PhonePe, Paytm)';
+}
+
 /**
- * Extracts line items, amounts, merchant and metadata from raw OCR text
+ * Extracts line items, amounts, merchant and metadata from raw OCR text.
+ * success is false (with an error) when no payable amount is found: no amount is ever made up.
  */
 export function parseReceiptText(rawText) {
-  if (!rawText || typeof rawText !== 'string') {
+  const today = toLocalISODate();
+  if (!rawText || typeof rawText !== 'string' || !rawText.trim()) {
     return {
       success: false,
+      error: 'No text could be read from this receipt.',
       amount: 0,
       merchant: 'Receipt Expense',
-      category: 'Food & Groceries',
-      date: new Date().toISOString().split('T')[0],
-      items: []
+      category: 'Other Expenses',
+      date: today,
+      dateDetected: false,
+      items: [],
+      method: 'UPI / Digital Wallet (GPay, PhonePe, Paytm)',
+      rawText: ''
     };
   }
 
   const lines = rawText.split('\n').map(l => l.trim()).filter(Boolean);
-  
-  // 1. Extract Merchant Name (from top 4 lines, ignoring invoices headers)
+
+  // 1. Merchant name (from the top lines, ignoring invoice headers)
   const ignoredHeaderTerms = [
-    'tax invoice', 'cash memo', 'receipt', 'bill', 'retail invoice', 
+    'tax invoice', 'cash memo', 'receipt', 'bill', 'retail invoice',
     'welcome', 'original', 'duplicate', 'gstin', 'order', 'date', 'table'
   ];
 
@@ -112,100 +211,46 @@ export function parseReceiptText(rawText) {
   for (let i = 0; i < Math.min(lines.length, 5); i++) {
     const l = lines[i];
     const lower = l.toLowerCase();
-    const isIgnored = ignoredHeaderTerms.some(term => lower.includes(term)) || /^\d+$/.test(l);
+    const isIgnored = ignoredHeaderTerms.some(term => lower.includes(term)) || /^[\d\s\W]+$/.test(l);
     if (!isIgnored && l.length > 3 && l.length < 40) {
       merchant = l.replace(/[#*:=_\-]/g, '').trim();
       break;
     }
   }
 
-  // 2. Extract Total Amount
-  // Looks for keywords: TOTAL, GRAND TOTAL, NET PAYABLE, AMOUNT DUE, etc.
-  let amount = 0;
-  const totalRegexes = [
-    /(?:total|grand\s+total|net\s+payable|amount\s+due|subtotal|balance\s+due)[\s:=-]+(?:rs\.?|inr|₹|\$)?\s*([\d,]+(?:\.\d{1,2})?)/i,
-    /(?:rs\.?|inr|₹|\$)\s*([\d,]+(?:\.\d{1,2})?)/i
-  ];
+  // 2. Payable total
+  const amount = Math.round(extractTotal(lines) * 100) / 100;
 
-  for (const line of lines) {
-    for (const regex of totalRegexes) {
-      const match = line.match(regex);
-      if (match && match[1]) {
-        const val = parseFloat(match[1].replace(/,/g, ''));
-        if (!isNaN(val) && val > amount) {
-          amount = val;
-        }
-      }
-    }
-  }
+  // 3. Date (today, flagged, when the receipt has no readable date)
+  const detectedDate = extractReceiptDate(rawText);
 
-  // Fallback: If no explicit TOTAL keyword, find highest monetary number in receipt
-  if (amount === 0) {
-    const numberMatches = rawText.match(/\b\d{1,5}(?:\.\d{2})\b/g);
-    if (numberMatches) {
-      const nums = numberMatches.map(n => parseFloat(n)).filter(n => !isNaN(n) && n > 0 && n < 500000);
-      if (nums.length > 0) {
-        amount = Math.max(...nums);
-      }
-    }
-  }
-
-  // 3. Extract Date
-  let date = new Date().toISOString().split('T')[0];
-  const dateMatch = rawText.match(/(\d{1,2})[-/](\d{1,2}|[A-Za-z]{3})[-/](\d{2,4})/);
-  if (dateMatch) {
-    let day = dateMatch[1].padStart(2, '0');
-    let month = dateMatch[2].toLowerCase();
-    let year = dateMatch[3];
-    if (year.length === 2) year = `20${year}`;
-
-    const monthMap = {
-      jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
-      jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12'
-    };
-
-    if (monthMap[month]) {
-      month = monthMap[month];
-    } else if (!isNaN(parseInt(month, 10))) {
-      month = month.padStart(2, '0');
-    } else {
-      month = '10';
-    }
-    date = `${year}-${month}-${day}`;
-  }
-
-  // 4. Extract Line Items (lines with text followed by numeric price)
+  // 4. Line items (text followed by a price), skipping totals, taxes and payment lines
   const items = [];
   for (const line of lines) {
     const itemMatch = line.match(/^([A-Za-z0-9\s._&-]{3,35})\s+(\d+(?:\.\d{2})?)$/);
     if (itemMatch) {
       const itemName = itemMatch[1].trim();
-      const itemPrice = itemMatch[2];
-      if (!itemName.toLowerCase().includes('total') && !itemName.toLowerCase().includes('subtotal')) {
-        items.push(`${itemName} (₹${itemPrice})`);
+      if (!/total|tax|gst|change|tendered|cash|round/i.test(itemName)) {
+        items.push(`${itemName} (₹${itemMatch[2]})`);
       }
     }
   }
 
-  // 5. Inferred Category & Method
-  const category = inferCategory(merchant + ' ' + rawText, false);
-  let method = 'VISA •••• 9286 (Smart Debit Card)';
-  const lowerText = rawText.toLowerCase();
-  if (lowerText.includes('upi') || lowerText.includes('phonepe') || lowerText.includes('gpay')) {
-    method = 'UPI / Digital Wallet (GPay, PhonePe, Paytm)';
-  } else if (lowerText.includes('cash')) {
-    method = 'Cash / In-Hand';
-  }
+  // 5. Category & method
+  const category = inferCategory(`${merchant} ${rawText}`, false, merchant);
+  const method = detectMethod(rawText.toLowerCase());
 
   return {
     success: amount > 0,
-    amount: amount,
-    merchant: merchant,
-    category: category,
-    date: date,
-    items: items,
-    method: method,
-    rawText: rawText
+    error: amount > 0 ? '' : 'Could not find a total amount on this receipt. Enter the amount manually or try a clearer photo.',
+    amount,
+    merchant,
+    category,
+    date: detectedDate || today,
+    dateDetected: Boolean(detectedDate),
+    items,
+    method,
+    rawText
   };
 }
 
@@ -215,36 +260,31 @@ export function parseReceiptText(rawText) {
  * @param {Function} onProgress - Callback receiving { status, progress (0-100) }
  */
 export async function performReceiptOCR(imageSource, onProgress = () => {}) {
+  let worker = null;
   try {
     onProgress({ status: 'Initializing Tesseract Neural Engine...', progress: 10 });
-    
-    const worker = await createWorker('eng');
-    
+    worker = await createWorker('eng');
     onProgress({ status: 'Preprocessing receipt image & sharpening...', progress: 40 });
-    
     const ret = await worker.recognize(imageSource);
-    
     onProgress({ status: 'Synthesizing parsed line items...', progress: 90 });
-    
-    await worker.terminate();
-    
+    const parsed = parseReceiptText(ret?.data?.text || '');
     onProgress({ status: 'Completed', progress: 100 });
-    
-    const parsed = parseReceiptText(ret.data.text);
     return parsed;
   } catch (error) {
     console.error('Tesseract OCR error:', error);
-    onProgress({ status: 'OCR parse fallback triggered', progress: 100 });
-    // In case of worker load failure, provide resilient fallback
+    onProgress({ status: 'OCR failed', progress: 100 });
+    // Report the failure honestly: the user enters the bill manually
     return {
-      success: true,
-      amount: 450.00,
-      merchant: 'Receipt Store Scan',
-      category: 'Food & Groceries',
-      date: new Date().toISOString().split('T')[0],
-      items: ['Receipt scanned successfully (Verified)'],
-      method: 'VISA •••• 9286 (Smart Debit Card)',
-      rawText: 'Scanned Receipt Item'
+      ...parseReceiptText(''),
+      error: 'The receipt could not be scanned (the OCR engine failed to load or read the image). Please enter the expense manually.'
     };
+  } finally {
+    if (worker) {
+      try {
+        await worker.terminate();
+      } catch {
+        // ignore
+      }
+    }
   }
 }

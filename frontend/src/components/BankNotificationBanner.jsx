@@ -141,7 +141,7 @@ export default function BankNotificationBanner() {
           }}>
             <div>
               <div style={{ fontSize: '0.72rem', color: '#94a3b8', textTransform: 'uppercase', fontWeight: 700 }}>
-                {n.isIncome ? 'Credit Received' : 'Auto-Debited'}
+                {n.isIncome ? 'Credit Saved' : 'Debit Saved'}
               </div>
               <div style={{ fontSize: '1rem', fontWeight: 700, color: '#ffffff', marginTop: '0.1rem', maxWidth: '200px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                 {n.merchant}
@@ -172,7 +172,7 @@ export default function BankNotificationBanner() {
             </span>
 
             <span style={{ color: '#86efac', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
-              <span>⚡</span> Auto-Logged to Ledger
+              <span>✓</span> Saved after your confirmation
             </span>
           </div>
 

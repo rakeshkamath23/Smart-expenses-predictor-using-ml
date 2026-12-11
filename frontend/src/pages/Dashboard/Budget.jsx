@@ -1,35 +1,78 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
+import { getStoredTransactions } from '../../utils/transactionStore';
+import { monthKey } from '../../utils/walletBalance';
+
+const DEFAULT_LIMIT = 20000;
+
+// Share of the monthly cap given to each category (at ₹20,000: 7,000 / 3,500 / 3,000 / 2,500 / 2,000 / 2,000)
+const CATEGORY_ALLOCATIONS = [
+  { cat: 'Food & Groceries', share: 0.35, icon: '🛒' },
+  { cat: 'Shopping & Apparel', share: 0.175, icon: '👕' },
+  { cat: 'Bills & Utilities', share: 0.15, icon: '💡' },
+  { cat: 'Transport & Commute', share: 0.125, icon: '🚗' },
+  { cat: 'Health & Medical', share: 0.10, icon: '💖' },
+  { cat: 'Entertainment & Leisure', share: 0.10, icon: '🎬' },
+];
+
+function readSavedLimit() {
+  try {
+    const value = parseFloat(localStorage.getItem('smart_expenses_budget_limit'));
+    return Number.isFinite(value) && value > 0 ? value : DEFAULT_LIMIT;
+  } catch {
+    return DEFAULT_LIMIT;
+  }
+}
 
 export default function Budget() {
-  const [monthlyLimit, setMonthlyLimit] = useState(() => {
-    try {
-      return localStorage.getItem('smart_expenses_budget_limit') || '20000';
-    } catch {
-      return '20000';
-    }
-  });
-  const [spent, setSpent] = useState('14570.00');
+  const [savedLimit, setSavedLimit] = useState(() => readSavedLimit());
+  const [monthlyLimit, setMonthlyLimit] = useState(() => String(readSavedLimit()));
+  const [transactions, setTransactions] = useState(() => getStoredTransactions());
   const [statusMessage, setStatusMessage] = useState('');
 
-  const limitNum = parseFloat(monthlyLimit) || 1;
-  const spentNum = parseFloat(spent) || 0;
+  useEffect(() => {
+    const handleUpdate = () => setTransactions(getStoredTransactions());
+    window.addEventListener('smart_expenses_transactions_updated', handleUpdate);
+    window.addEventListener('storage', handleUpdate);
+    return () => {
+      window.removeEventListener('smart_expenses_transactions_updated', handleUpdate);
+      window.removeEventListener('storage', handleUpdate);
+    };
+  }, []);
+
+  // This calendar month's expenses, from the saved transactions
+  const currentMonth = monthKey(new Date());
+  const monthExpenses = transactions.filter((t) => t && !t.isIncome && typeof t.date === 'string' && t.date.startsWith(currentMonth));
+  const spentByCategory = {};
+  for (const t of monthExpenses) {
+    spentByCategory[t.category] = (spentByCategory[t.category] || 0) + Math.abs(Number(t.amount) || 0);
+  }
+
+  const limitNum = savedLimit;
+  const spentNum = Math.round(monthExpenses.reduce((sum, t) => sum + Math.abs(Number(t.amount) || 0), 0) * 100) / 100;
   const percentage = Math.min(100, Math.round((spentNum / limitNum) * 100));
 
-  const categoryBudgets = [
-    { cat: 'Groceries', spent: 5240.00, limit: 7000, icon: '🛒' },
-    { cat: 'Clothes and Shoes', spent: 2620.00, limit: 3500, icon: '👕' },
-    { cat: 'Cafes and Restaurants', spent: 2410.00, limit: 3000, icon: '☕' },
-    { cat: 'Sport', spent: 1840.00, limit: 2500, icon: '🏋️' },
-    { cat: 'Health', spent: 1370.00, limit: 2000, icon: '💖' },
-    { cat: 'Travel', spent: 1090.00, limit: 2000, icon: '✈️' },
-  ];
+  const categoryBudgets = CATEGORY_ALLOCATIONS.map((a) => ({
+    cat: a.cat,
+    icon: a.icon,
+    spent: Math.round((spentByCategory[a.cat] || 0) * 100) / 100,
+    limit: Math.round(limitNum * a.share)
+  }));
 
   const handleUpdate = (e) => {
     e.preventDefault();
+    const value = parseFloat(monthlyLimit);
+    if (!Number.isFinite(value) || value <= 0) {
+      setStatusMessage('⚠️ Enter a monthly cap greater than ₹0.');
+      setTimeout(() => setStatusMessage(''), 4000);
+      return;
+    }
+    const rounded = Math.round(value * 100) / 100;
     try {
-      localStorage.setItem('smart_expenses_budget_limit', monthlyLimit);
+      localStorage.setItem('smart_expenses_budget_limit', String(rounded));
     } catch {}
-    setStatusMessage(`✅ Monthly target cap updated to ₹${parseFloat(monthlyLimit).toLocaleString('en-IN', { minimumFractionDigits: 2 })}!`);
+    setSavedLimit(rounded);
+    setMonthlyLimit(String(rounded));
+    setStatusMessage(`✅ Monthly target cap updated to ₹${rounded.toLocaleString('en-IN', { minimumFractionDigits: 2 })}!`);
     setTimeout(() => setStatusMessage(''), 4000);
   };
 
@@ -101,7 +144,7 @@ export default function Budget() {
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '1rem', marginBottom: '2rem' }}>
           {categoryBudgets.map((cb) => {
-            const catPct = Math.round((cb.spent / cb.limit) * 100);
+            const catPct = cb.limit > 0 ? Math.round((cb.spent / cb.limit) * 100) : 0;
             return (
               <div key={cb.cat} className="card-white" style={{ borderRadius: '18px', padding: '1.25rem' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem' }}>
@@ -115,7 +158,7 @@ export default function Budget() {
                 </div>
                 <div style={{ fontSize: '1.15rem', fontWeight: 800 }}>₹{cb.spent.toLocaleString('en-IN', { minimumFractionDigits: 2 })} / ₹{cb.limit.toLocaleString('en-IN')}</div>
                 <div className="progress-track" style={{ height: '7px', marginTop: '0.65rem', background: '#e2e8f0', borderRadius: '9999px', overflow: 'hidden' }}>
-                  <div className="progress-fill" style={{ width: `${catPct}%`, height: '100%', background: catPct > 85 ? '#ef4444' : '#2563eb', borderRadius: '9999px' }} />
+                  <div className="progress-fill" style={{ width: `${Math.min(100, catPct)}%`, height: '100%', background: catPct > 85 ? '#ef4444' : '#2563eb', borderRadius: '9999px' }} />
                 </div>
               </div>
             );
@@ -130,6 +173,8 @@ export default function Budget() {
           <form onSubmit={handleUpdate} style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
             <input
               type="number"
+              min="1"
+              step="0.01"
               className="form-input"
               value={monthlyLimit}
               onChange={(e) => setMonthlyLimit(e.target.value)}

@@ -11,7 +11,7 @@ export default function Interactive3DCard({
     last4: '9286',
     nameOnCard: 'Rakesh Kamath',
     expiry: '08/32',
-    cvv: '842',
+    cvv: '•••',
     theme: 'sapphire',
     isFrozen: false,
     isPrimary: true
@@ -149,7 +149,8 @@ export default function Interactive3DCard({
   const last4 = card?.last4 || (card?.cardNumber ? card.cardNumber.replace(/\s/g, '').slice(-4) : '9286');
   const nameOnCard = card?.nameOnCard || 'Rakesh Kamath';
   const expiry = card?.expiry || '08/32';
-  const cvv = card?.cvv || '842';
+  // Saved cards never keep the CVV; only the add-card preview passes what is being typed
+  const cvv = card?.cvv || '•••';
   const isFrozen = card?.isFrozen || false;
 
   return (

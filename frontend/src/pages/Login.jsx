@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useLocation } from 'react-router-dom';
+import { authenticate, DEMO_ACCOUNT } from '../utils/userStore';
 
 export default function Login({ onContinue, isEmbedded = false }) {
   const [formData, setFormData] = useState({
@@ -9,6 +10,9 @@ export default function Login({ onContinue, isEmbedded = false }) {
   const [statusMessage, setStatusMessage] = useState('');
   const [isLoggedIn, setIsLoggedIn] = useState(false);
   const navigate = useNavigate();
+  const location = useLocation();
+  // After a redirect from a protected page, return there once signed in
+  const returnTo = typeof location.state?.from === 'string' && location.state.from.startsWith('/') ? location.state.from : '/dashboard';
 
   const [showPassword, setShowPassword] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
@@ -19,8 +23,19 @@ export default function Login({ onContinue, isEmbedded = false }) {
     if (errorMessage) setErrorMessage('');
   };
 
-  const handleSubmit = (e) => {
+  const finishSignIn = () => {
+    setTimeout(() => {
+      if (onContinue) {
+        onContinue();
+      } else {
+        navigate(returnTo);
+      }
+    }, 150);
+  };
+
+  const handleSubmit = async (e) => {
     e.preventDefault();
+    if (statusMessage) return;
     if (!formData.username.trim()) {
       setErrorMessage('Please enter your username or email address.');
       return;
@@ -29,30 +44,18 @@ export default function Login({ onContinue, isEmbedded = false }) {
       setErrorMessage('Please enter your password.');
       return;
     }
-    if (formData.password.length < 4) {
-      setErrorMessage('Password must be at least 4 characters long.');
-      return;
-    }
 
     setStatusMessage('Signing in...');
     setErrorMessage('');
-    
-    try {
-      localStorage.setItem('smart_expenses_user', JSON.stringify({
-        username: formData.username,
-        isLoggedIn: true
-      }));
-    } catch {
-      // ignore
-    }
 
-    setTimeout(() => {
-      if (onContinue) {
-        onContinue();
-      } else {
-        navigate('/dashboard');
-      }
-    }, 150);
+    // Verify the password against the stored salted hash before granting access
+    const result = await authenticate(formData.username, formData.password);
+    if (!result.ok) {
+      setStatusMessage('');
+      setErrorMessage(result.error);
+      return;
+    }
+    finishSignIn();
   };
 
   const handleContinue = () => {
@@ -246,21 +249,18 @@ export default function Login({ onContinue, isEmbedded = false }) {
 
             <button
               type="button"
-              onClick={() => {
-                setFormData({ username: 'rakesh', password: 'password123' });
+              onClick={async () => {
+                if (statusMessage) return;
+                setFormData({ username: DEMO_ACCOUNT.username, password: DEMO_ACCOUNT.password });
+                setErrorMessage('');
                 setStatusMessage('Signing in as demo user...');
-                try {
-                  localStorage.setItem('smart_expenses_user', JSON.stringify({
-                    username: 'rakesh',
-                    isLoggedIn: true
-                  }));
-                } catch {
-                  // ignore
+                const result = await authenticate(DEMO_ACCOUNT.username, DEMO_ACCOUNT.password);
+                if (!result.ok) {
+                  setStatusMessage('');
+                  setErrorMessage(result.error);
+                  return;
                 }
-                setTimeout(() => {
-                  if (onContinue) onContinue();
-                  else navigate('/dashboard');
-                }, 150);
+                finishSignIn();
               }}
               style={{
                 background: 'rgba(37, 99, 235, 0.08)',

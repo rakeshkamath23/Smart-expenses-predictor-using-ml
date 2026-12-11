@@ -1,5 +1,6 @@
 import React from 'react';
-import { Routes, Route, Navigate } from 'react-router-dom';
+import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { isAuthenticated } from '../utils/userStore';
 
 // Root Entry Pages
 import Opening from '../pages/Opening';
@@ -22,6 +23,15 @@ import Profile from '../pages/Dashboard/Profile';
 // Chat AI Assistant
 import ChatView from '../pages/Chat/ChatView';
 
+/** Pages behind sign-in: anyone not signed in is sent to /login */
+function RequireAuth({ children }) {
+  const location = useLocation();
+  if (!isAuthenticated()) {
+    return <Navigate to="/login" replace state={{ from: location.pathname }} />;
+  }
+  return children;
+}
+
 export default function AppRoutes() {
   return (
     <Routes>
@@ -30,11 +40,11 @@ export default function AppRoutes() {
       <Route path="/opening" element={<Opening />} />
       <Route path="/login" element={<Login />} />
       <Route path="/register" element={<Register />} />
-      <Route path="/chat" element={<ChatView />} />
+      <Route path="/chat" element={<RequireAuth><ChatView /></RequireAuth>} />
       <Route path="/ai" element={<Navigate to="/chat" replace />} />
 
       {/* Dashboard Nested Routes */}
-      <Route path="/dashboard" element={<Dashboard />}>
+      <Route path="/dashboard" element={<RequireAuth><Dashboard /></RequireAuth>}>
         <Route index element={<Overview />} />
         <Route path="overview" element={<Overview />} />
         <Route path="chat" element={<ChatView />} />
@@ -59,6 +69,7 @@ export default function AppRoutes() {
 
       {/* Catch-all 404 */}
       <Route path="*" element={<NotFound />} />
+
     </Routes>
   );
 }

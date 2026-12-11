@@ -108,13 +108,19 @@ export const DEFAULT_TRANSACTIONS = [
   },
 ];
 
+// Legacy clean-up: old demo records mentioning HDFC are hidden. Transactions the user
+// saved from a Bank SMS are always kept, whichever bank sent the SMS.
+const isLegacyHdfcRecord = (t) =>
+  t?.source !== 'Bank SMS' && JSON.stringify(t).toLowerCase().includes('hdfc');
+
 export function getStoredTransactions() {
   try {
     const saved = localStorage.getItem('smart_expenses_transactions');
-    if (saved) {
+    if (saved !== null) {
       const parsed = JSON.parse(saved);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed.filter((t) => !JSON.stringify(t).toLowerCase().includes('hdfc'));
+      // An empty array is a valid ledger (e.g. after undoing every entry): do not re-seed demo data
+      if (Array.isArray(parsed)) {
+        return parsed.filter((t) => t && typeof t === 'object' && !isLegacyHdfcRecord(t));
       }
     }
   } catch (err) {
@@ -147,7 +153,35 @@ export function deleteTransaction(txId) {
   } catch (err) {
     console.error('Failed to delete transaction from localStorage', err);
   }
+  // Keep the Bank SMS history in step: an undone transaction is no longer listed as saved
+  removeBankNotificationAuditEntry(txId);
   return updated;
+}
+
+const normalizeText = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+
+/**
+ * Duplicate check for a transaction about to be saved.
+ * Returns { kind: 'exact', match } when the same SMS (or the same bank reference number)
+ * was already saved, { kind: 'similar', match } when a transaction with the same type,
+ * amount, date and description exists, otherwise null.
+ */
+export function findDuplicateTransaction(candidate, transactions = getStoredTransactions()) {
+  if (!candidate) return null;
+  const exact = transactions.find((t) =>
+    (candidate.smsFingerprint && t.smsFingerprint === candidate.smsFingerprint) ||
+    (candidate.refNumber && t.refNumber && String(t.refNumber) === String(candidate.refNumber))
+  );
+  if (exact) return { kind: 'exact', match: exact };
+
+  const amount = Math.abs(Number(candidate.amount) || 0);
+  const similar = transactions.find((t) =>
+    Boolean(t.isIncome) === Boolean(candidate.isIncome) &&
+    Math.abs(Math.abs(Number(t.amount) || 0) - amount) < 0.005 &&
+    t.date === candidate.date &&
+    normalizeText(t.merchant || t.name) === normalizeText(candidate.merchant)
+  );
+  return similar ? { kind: 'similar', match: similar } : null;
 }
 
 // Bank Notification Audit Log
@@ -159,7 +193,7 @@ export function getBankNotificationAuditLog() {
     if (saved) {
       const parsed = JSON.parse(saved);
       if (Array.isArray(parsed)) {
-        return parsed.filter((item) => !JSON.stringify(item).toLowerCase().includes('hdfc'));
+        return parsed.filter((item) => item?.confirmed || !JSON.stringify(item).toLowerCase().includes('hdfc'));
       }
     }
   } catch (err) {
@@ -181,6 +215,20 @@ export function saveBankNotificationAuditLog(logItem) {
   }
 }
 
+export function removeBankNotificationAuditEntry(txId) {
+  if (txId === undefined || txId === null) return;
+  try {
+    const current = getBankNotificationAuditLog();
+    const updated = current.filter((item) => item.txId !== txId);
+    if (updated.length !== current.length) {
+      localStorage.setItem(BANK_AUDIT_LOG_KEY, JSON.stringify(updated));
+      window.dispatchEvent(new CustomEvent('smart_expenses_bank_audit_updated', { detail: updated }));
+    }
+  } catch (err) {
+    console.error('Failed to update bank notification audit', err);
+  }
+}
+
 export function clearBankNotificationAuditLog() {
   try {
     localStorage.removeItem(BANK_AUDIT_LOG_KEY);
@@ -189,7 +237,7 @@ export function clearBankNotificationAuditLog() {
 }
 
 // Dispatches a global bank notification event for in-app floating banner & audio
-export function broadcastBankNotification(parsedTx, source = 'Auto-Listener') {
+export function broadcastBankNotification(parsedTx, source = 'Bank SMS') {
   window.dispatchEvent(new CustomEvent('smart_expenses_bank_notification_received', {
     detail: {
       ...parsedTx,

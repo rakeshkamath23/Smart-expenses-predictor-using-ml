@@ -1,56 +1,104 @@
 import React, { useState, useEffect } from 'react';
 import Interactive3DCard from '../../components/Interactive3DCard';
+import { getStoredUser, getInitials } from '../../utils/userStore';
 
-const DEFAULT_CARDS = [
-  {
-    id: 'card-1',
-    nameOnCard: 'Rakesh Kamath',
-    cardNumber: '4532 8921 7382 9286',
-    last4: '9286',
-    expiry: '08/32',
-    cvv: '842',
-    network: 'VISA',
-    theme: 'sapphire',
-    isPrimary: true,
-    isFrozen: false,
-    cardType: 'Smart Debit Card'
-  },
-  {
-    id: 'card-2',
-    nameOnCard: 'Rakesh Kamath',
-    cardNumber: '5412 7534 8920 4028',
-    last4: '4028',
-    expiry: '11/29',
-    cvv: '428',
-    network: 'Mastercard',
-    theme: 'violet',
-    isPrimary: false,
-    isFrozen: false,
-    cardType: 'Titanium Platinum Credit'
+/** Only the last 4 digits of a card are ever kept */
+function maskCardNumber(last4 = '') {
+  return `•••• •••• •••• ${last4}`;
+}
+
+/** Strips anything sensitive (full number, CVV) from a stored card */
+function sanitizeCard(card) {
+  const { cvv: _cvv, ...rest } = card || {};
+  const digits = String(rest.cardNumber || '').replace(/\D/g, '');
+  const last4 = String(rest.last4 || digits.slice(-4) || '').slice(-4);
+  return { ...rest, last4, cardNumber: maskCardNumber(last4) };
+}
+
+/** MM/YY that is a real month and not in the past */
+function validateExpiry(value, now = new Date()) {
+  const match = /^(\d{2})\/(\d{2})$/.exec(value || '');
+  if (!match) return 'Please enter a valid expiry date (MM/YY).';
+  const month = Number(match[1]);
+  const year = 2000 + Number(match[2]);
+  if (month < 1 || month > 12) return 'Expiry month must be between 01 and 12.';
+  if (year < now.getFullYear() || (year === now.getFullYear() && month < now.getMonth() + 1)) {
+    return 'This card has expired. Please check the expiry date.';
   }
-];
+  return '';
+}
+
+/** Returns default cards with the current user's name on them */
+function getDefaultCards() {
+  const username = getStoredUser().username || 'Cardholder';
+  return [
+    {
+      id: 'card-1',
+      nameOnCard: username,
+      cardNumber: maskCardNumber('9286'),
+      last4: '9286',
+      expiry: '08/32',
+      network: 'VISA',
+      theme: 'sapphire',
+      isPrimary: true,
+      isFrozen: false,
+      cardType: 'Smart Debit Card'
+    },
+    {
+      id: 'card-2',
+      nameOnCard: username,
+      cardNumber: maskCardNumber('4028'),
+      last4: '4028',
+      expiry: '11/29',
+      network: 'Mastercard',
+      theme: 'violet',
+      isPrimary: false,
+      isFrozen: false,
+      cardType: 'Titanium Platinum Credit'
+    }
+  ];
+}
 
 export default function Profile() {
-  // Load cards from localStorage or fallback to defaults
+  // Load cards from localStorage or fallback to defaults.
+  // Also patch nameOnCard to match the current logged-in user.
   const [cards, setCards] = useState(() => {
+    const username = getStoredUser().username || 'Cardholder';
     try {
       const saved = localStorage.getItem('smart_expenses_cards');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          // Sync name on all cards with current user
+          return parsed.map((c) => ({ ...sanitizeCard(c), nameOnCard: username }));
+        }
       }
     } catch {
       // fallback
     }
-    return DEFAULT_CARDS;
+    return getDefaultCards();
   });
+
+  // Reactive user profile from localStorage
+  const [user, setUser] = useState(() => getStoredUser());
+  useEffect(() => {
+    const onUserUpdate = () => {
+      const updated = getStoredUser();
+      setUser(updated);
+      // Sync nameOnCard on ALL existing cards whenever user info changes
+      const newName = updated.username || 'Cardholder';
+      setCards((prev) => prev.map((c) => ({ ...c, nameOnCard: newName })));
+    };
+    window.addEventListener('smart_expenses_user_updated', onUserUpdate);
+    return () => window.removeEventListener('smart_expenses_user_updated', onUserUpdate);
+  }, []);
 
   const [notification, setNotification] = useState('');
   const [isModalOpen, setIsModalOpen] = useState(false);
 
-  // New Card Form State
-  const [formData, setFormData] = useState({
-    nameOnCard: 'Rakesh Kamath',
+  // New Card Form State — pre-fill nameOnCard with logged-in username
+  const [formData, setFormData] = useState(() => ({
+    nameOnCard: getStoredUser().username || 'Cardholder',
     cardNumber: '',
     expiry: '',
     cvv: '',
@@ -58,11 +106,11 @@ export default function Profile() {
     theme: 'sapphire',
     isPrimary: false,
     cardType: 'Smart Debit Card'
-  });
+  }));
 
   // Save cards to localStorage whenever updated
   useEffect(() => {
-    localStorage.setItem('smart_expenses_cards', JSON.stringify(cards));
+    localStorage.setItem('smart_expenses_cards', JSON.stringify(cards.map(sanitizeCard)));
     window.dispatchEvent(new Event('smart_expenses_cards_updated'));
   }, [cards]);
 
@@ -109,8 +157,13 @@ export default function Profile() {
       alert('Please enter a valid card number (at least 12-16 digits).');
       return;
     }
-    if (!formData.expiry || formData.expiry.length < 5) {
-      alert('Please enter a valid expiry date (MM/YY).');
+    const expiryError = validateExpiry(formData.expiry);
+    if (expiryError) {
+      alert(expiryError);
+      return;
+    }
+    if (formData.cvv && !/^\d{3,4}$/.test(formData.cvv)) {
+      alert('Security code must be 3 or 4 digits.');
       return;
     }
 
@@ -118,7 +171,7 @@ export default function Profile() {
     const newCard = {
       id: `card-${Date.now()}`,
       nameOnCard: formData.nameOnCard.trim() || 'Cardholder',
-      cardNumber: formData.cardNumber,
+      cardNumber: maskCardNumber(last4Digits),
       last4: last4Digits,
       expiry: formData.expiry,
       network: formData.network,
@@ -138,9 +191,9 @@ export default function Profile() {
     setIsModalOpen(false);
     showNotification(`✅ Successfully linked ${newCard.network} card ending in •••• ${last4Digits}!`);
 
-    // Reset Form
+    // Reset Form — use current username as default nameOnCard
     setFormData({
-      nameOnCard: 'Rakesh Kamath',
+      nameOnCard: user.username || 'Cardholder',
       cardNumber: '',
       expiry: '',
       cvv: '',
@@ -190,10 +243,10 @@ export default function Profile() {
       return;
     }
 
-    const remaining = cards.filter((c) => c.id !== cardId);
+    let remaining = cards.filter((c) => c.id !== cardId);
     // If the removed card was primary, assign first available as primary
     if (cardToDelete?.isPrimary && remaining.length > 0) {
-      remaining[0].isPrimary = true;
+      remaining = remaining.map((c, i) => (i === 0 ? { ...c, isPrimary: true } : c));
     }
     setCards(remaining);
     showNotification(`🗑️ Removed card ending in •••• ${cardToDelete?.last4}.`);
@@ -250,17 +303,19 @@ export default function Profile() {
           color: '#fff',
           fontWeight: 800
         }}>
-          RK
+          {getInitials(user.username || '')}
         </div>
         <div style={{ flex: 1 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
-            <h2 style={{ fontSize: '1.5rem', fontWeight: 800, color: '#fff' }}>Rakesh Kamath</h2>
+            <h2 style={{ fontSize: '1.5rem', fontWeight: 800, color: '#fff' }}>
+              {user.username || 'User'}
+            </h2>
             <span className="badge badge-success">
               {cards.filter((c) => !c.isFrozen).length} Active Card{cards.filter((c) => !c.isFrozen).length !== 1 ? 's' : ''}
             </span>
           </div>
           <div style={{ color: '#93c5fd', fontSize: '0.9rem', marginTop: '0.25rem' }}>
-            rakesh@example.com &bull; Primary Card: {primaryCard ? `${primaryCard.network} •••• ${primaryCard.last4}` : 'None'}
+            {user.email || 'No email set'} &bull; Primary Card: {primaryCard ? `${primaryCard.network} •••• ${primaryCard.last4}` : 'None'}
           </div>
         </div>
 
@@ -291,12 +346,12 @@ export default function Profile() {
           <div className="grid-2">
             <div className="form-group">
               <label className="form-label">Username</label>
-              <input type="text" className="form-input" value="rakesh" readOnly />
+              <input type="text" className="form-input" value={user.username || ''} readOnly />
             </div>
 
             <div className="form-group">
               <label className="form-label">Phone Number</label>
-              <input type="text" className="form-input" value="+91 9876543210" readOnly />
+              <input type="text" className="form-input" value={user.phone_number || 'Not set'} readOnly />
             </div>
           </div>
 
@@ -514,10 +569,10 @@ export default function Profile() {
                 <Interactive3DCard
                   card={{
                     nameOnCard: formData.nameOnCard || 'Cardholder',
-                    cardNumber: formData.cardNumber || '4532 8921 7382 9286',
-                    last4: formData.cardNumber ? formData.cardNumber.replace(/\s/g, '').slice(-4) : '9286',
-                    expiry: formData.expiry || '08/32',
-                    cvv: formData.cvv || '842',
+                    cardNumber: formData.cardNumber || maskCardNumber('0000'),
+                    last4: formData.cardNumber ? formData.cardNumber.replace(/\s/g, '').slice(-4) : '0000',
+                    expiry: formData.expiry || 'MM/YY',
+                    cvv: formData.cvv ? '•'.repeat(formData.cvv.length) : '•••',
                     network: formData.network || 'VISA',
                     theme: formData.theme || 'sapphire',
                     isPrimary: formData.isPrimary,

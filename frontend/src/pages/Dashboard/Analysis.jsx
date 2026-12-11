@@ -1,136 +1,100 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
+import { getStoredTransactions } from '../../utils/transactionStore';
+import { monthLabel } from '../../utils/forecast';
+import { monthKey } from '../../utils/walletBalance';
+
+// Visual bubble slots, largest first (sizes/positions are defined in index.css)
+const BUBBLE_SLOTS = ['bubble-dominant', 'bubble-clothes', 'bubble-cafes', 'bubble-sports', 'bubble-health', 'bubble-travel'];
+
+const CATEGORY_STYLE = {
+  'Food & Groceries': { icon: '🛒', color: '#38bdf8', desc: 'Supermarkets, groceries, restaurants and food delivery' },
+  'Shopping & Apparel': { icon: '👕', color: '#818cf8', desc: 'Apparel, footwear, electronics and online shopping' },
+  'Transport & Commute': { icon: '🚗', color: '#34d399', desc: 'Cabs, fuel, metro, trains and flights' },
+  'Health & Medical': { icon: '💖', color: '#f43f5e', desc: 'Pharmacy, doctor visits, gym and wellness' },
+  'Bills & Utilities': { icon: '💡', color: '#60a5fa', desc: 'Electricity, water, mobile, broadband and subscriptions' },
+  'Entertainment & Leisure': { icon: '🎬', color: '#fbbf24', desc: 'Movies, streaming, cafes and outings' },
+  'Education & Courses': { icon: '📚', color: '#a78bfa', desc: 'Courses, books and tuition fees' },
+  'Other Expenses': { icon: '📦', color: '#94a3b8', desc: 'Everything else' }
+};
+
+const EMPTY_CATEGORY = {
+  name: 'No expenses yet',
+  pct: '0.0%',
+  amount: 0,
+  icon: '📭',
+  className: 'bubble-dominant',
+  color: '#94a3b8',
+  desc: 'Add an expense to see your category breakdown.'
+};
+
+/** Category totals for one 'YYYY-MM' month, mapped onto the six bubble slots */
+function buildMonthCategories(expenses, key) {
+  const totals = {};
+  for (const t of expenses) {
+    if (!t.date || !t.date.startsWith(key)) continue;
+    const cat = t.category || 'Other Expenses';
+    totals[cat] = (totals[cat] || 0) + Math.abs(Number(t.amount) || 0);
+  }
+  let entries = Object.entries(totals).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
+  if (entries.length > BUBBLE_SLOTS.length) {
+    const rest = entries.slice(BUBBLE_SLOTS.length - 1).reduce((sum, [, v]) => sum + v, 0);
+    entries = [...entries.slice(0, BUBBLE_SLOTS.length - 1), ['Other Expenses', rest]];
+  }
+  const total = entries.reduce((sum, [, v]) => sum + v, 0);
+  return entries.map(([name, amount], i) => ({
+    name,
+    pct: `${total > 0 ? ((amount / total) * 100).toFixed(1) : '0.0'}%`,
+    amount: Math.round(amount * 100) / 100,
+    icon: (CATEGORY_STYLE[name] || CATEGORY_STYLE['Other Expenses']).icon,
+    className: BUBBLE_SLOTS[i],
+    color: (CATEGORY_STYLE[name] || CATEGORY_STYLE['Other Expenses']).color,
+    desc: (CATEGORY_STYLE[name] || { desc: 'Other spending' }).desc
+  }));
+}
 
 export default function Analysis() {
-  const [selectedBubble, setSelectedBubble] = useState('Groceries');
-  const [selectedMonth, setSelectedMonth] = useState('september'); // 'september' (current) or 'august' (previous)
+  const [selectedBubble, setSelectedBubble] = useState('');
+  const [selectedMonth, setSelectedMonth] = useState('september'); // 'september' = latest month with data, 'august' = the one before
   const [currency] = useState('₹');
   const [displayMode, setDisplayMode] = useState('spheres'); // 'spheres' (3D glass bubbles) or 'grid' (clean vertical list)
 
-  const monthlyData = {
-    september: {
-      label: 'September 2026',
-      shortLabel: 'Sep 2026',
-      badge: 'Current Month',
-      categories: [
-        { 
-          name: 'Groceries', 
-          pct: '32.8%', 
-          amount: 6043.60, 
-          icon: '🛒', 
-          className: 'bubble-dominant',
-          color: '#38bdf8',
-          desc: 'Supermarkets, organic food, daily household items'
-        },
-        { 
-          name: 'Clothes and Shoes', 
-          pct: '16.1%', 
-          amount: 2966.50, 
-          icon: '👕', 
-          className: 'bubble-clothes',
-          color: '#818cf8',
-          desc: 'Apparel, footwear, seasonal wardrobe updates'
-        },
-        { 
-          name: 'Cafes and Restaurants', 
-          pct: '14.8%', 
-          amount: 2727.00, 
-          icon: '☕', 
-          className: 'bubble-cafes',
-          color: '#fbbf24',
-          desc: 'Coffee shops, dining out, weekend social brunches'
-        },
-        { 
-          name: 'Sport', 
-          pct: '11.3%', 
-          amount: 2082.00, 
-          icon: '🏋️', 
-          className: 'bubble-sports',
-          color: '#34d399',
-          desc: 'Gym membership, fitness equipment, supplements'
-        },
-        { 
-          name: 'Health', 
-          pct: '8.4%', 
-          amount: 1547.70, 
-          icon: '💖', 
-          className: 'bubble-health',
-          color: '#f43f5e',
-          desc: 'Pharmacy prescriptions, wellness checks, dental'
-        },
-        { 
-          name: 'Travel', 
-          pct: '6.7%', 
-          amount: 1234.50, 
-          icon: '✈️', 
-          className: 'bubble-travel',
-          color: '#60a5fa',
-          desc: 'Flight tickets, train passes, city public transit'
-        },
-      ]
-    },
-    august: {
-      label: 'August 2026',
-      shortLabel: 'Aug 2026',
-      badge: 'Previous Month',
-      categories: [
-        { 
-          name: 'Groceries', 
-          pct: '33.1%', 
-          amount: 5820.00, 
-          icon: '🛒', 
-          className: 'bubble-dominant',
-          color: '#38bdf8',
-          desc: 'Supermarkets, organic food, daily household items'
-        },
-        { 
-          name: 'Clothes and Shoes', 
-          pct: '19.6%', 
-          amount: 3450.00, 
-          icon: '👕', 
-          className: 'bubble-clothes',
-          color: '#818cf8',
-          desc: 'Apparel, footwear, seasonal wardrobe updates'
-        },
-        { 
-          name: 'Cafes and Restaurants', 
-          pct: '16.4%', 
-          amount: 2890.00, 
-          icon: '☕', 
-          className: 'bubble-cafes',
-          color: '#fbbf24',
-          desc: 'Coffee shops, dining out, weekend social brunches'
-        },
-        { 
-          name: 'Sport', 
-          pct: '11.1%', 
-          amount: 1950.00, 
-          icon: '🏋️', 
-          className: 'bubble-sports',
-          color: '#34d399',
-          desc: 'Gym membership, fitness equipment, supplements'
-        },
-        { 
-          name: 'Health', 
-          pct: '6.4%', 
-          amount: 1120.00, 
-          icon: '💖', 
-          className: 'bubble-health',
-          color: '#f43f5e',
-          desc: 'Pharmacy prescriptions, wellness checks, dental'
-        },
-        { 
-          name: 'Travel', 
-          pct: '13.4%', 
-          amount: 2350.00, 
-          icon: '✈️', 
-          className: 'bubble-travel',
-          color: '#60a5fa',
-          desc: 'Flight tickets, train passes, city public transit'
-        },
-      ]
-    }
+  // Live data: the latest month with expenses and the month with expenses before it
+  const [transactions, setTransactions] = useState(() => getStoredTransactions());
+  useEffect(() => {
+    const handleUpdate = () => setTransactions(getStoredTransactions());
+    window.addEventListener('smart_expenses_transactions_updated', handleUpdate);
+    window.addEventListener('storage', handleUpdate);
+    return () => {
+      window.removeEventListener('smart_expenses_transactions_updated', handleUpdate);
+      window.removeEventListener('storage', handleUpdate);
+    };
+  }, []);
+
+  const expenses = transactions.filter((t) => t && !t.isIncome && typeof t.date === 'string' && Math.abs(Number(t.amount) || 0) > 0);
+  const expenseMonths = [...new Set(expenses.map((t) => t.date.slice(0, 7)))].sort().reverse();
+  const todayKey = monthKey(new Date());
+  const makeMonth = (key, fallbackBadge) => {
+    if (!key) return null;
+    const label = monthLabel(key);
+    const cats = buildMonthCategories(expenses, key);
+    return {
+      key,
+      label,
+      shortLabel: `${label.split(' ')[0].slice(0, 3)} ${label.split(' ')[1]}`,
+      badge: key === todayKey ? 'Current Month' : fallbackBadge,
+      categories: cats.length > 0 ? cats : [EMPTY_CATEGORY]
+    };
   };
+  const monthlyData = {
+    september: makeMonth(expenseMonths[0], 'Latest Month') || {
+      key: null, label: 'No expenses yet', shortLabel: '—', badge: 'Current Month', categories: [EMPTY_CATEGORY]
+    },
+    august: makeMonth(expenseMonths[1], 'Previous Month')
+  };
+  if (selectedMonth === 'august' && !monthlyData.august) {
+    monthlyData.august = monthlyData.september;
+  }
 
   const currentMonthData = monthlyData[selectedMonth];
   const categories = currentMonthData.categories;
@@ -153,11 +117,12 @@ export default function Analysis() {
             <button
               type="button"
               onClick={() => setSelectedMonth('august')}
+              disabled={!expenseMonths[1]}
               className={`analysis-month-btn ${selectedMonth === 'august' ? 'active' : ''}`}
             >
               <span>◀</span>
-              <span className="full-month-label">August 2026 (Previous)</span>
-              <span className="short-month-label">Aug 2026</span>
+              <span className="full-month-label">{expenseMonths[1] ? `${monthLabel(expenseMonths[1])} (Previous)` : 'No earlier month'}</span>
+              <span className="short-month-label">{expenseMonths[1] ? monthlyData.august.shortLabel : '—'}</span>
             </button>
 
             <button
@@ -165,8 +130,8 @@ export default function Analysis() {
               onClick={() => setSelectedMonth('september')}
               className={`analysis-month-btn ${selectedMonth === 'september' ? 'active' : ''}`}
             >
-              <span className="full-month-label">September 2026 (Current)</span>
-              <span className="short-month-label">Sep 2026</span>
+              <span className="full-month-label">{monthlyData.september.label} ({monthlyData.september.badge === 'Current Month' ? 'Current' : 'Latest'})</span>
+              <span className="short-month-label">{monthlyData.september.shortLabel}</span>
               <span>▶</span>
             </button>
           </div>
@@ -216,10 +181,10 @@ export default function Analysis() {
                 className={`glass-sphere-bubble ${c.className}`}
                 onClick={() => setSelectedBubble(c.name)}
                 style={{
-                  borderWidth: selectedBubble === c.name ? '2.5px' : '1.5px',
-                  borderColor: selectedBubble === c.name ? '#ffffff' : 'rgba(255, 255, 255, 0.35)',
-                  transform: selectedBubble === c.name ? 'scale(1.1) translateY(-4px)' : 'none',
-                  boxShadow: selectedBubble === c.name ? '0 0 35px rgba(56, 189, 248, 0.7)' : undefined
+                  borderWidth: activeCategory.name === c.name ? '2.5px' : '1.5px',
+                  borderColor: activeCategory.name === c.name ? '#ffffff' : 'rgba(255, 255, 255, 0.35)',
+                  transform: activeCategory.name === c.name ? 'scale(1.1) translateY(-4px)' : 'none',
+                  boxShadow: activeCategory.name === c.name ? '0 0 35px rgba(56, 189, 248, 0.7)' : undefined
                 }}
                 title={`Click to view ${c.name} details`}
               >
@@ -236,7 +201,7 @@ export default function Analysis() {
               <div
                 key={c.name}
                 onClick={() => setSelectedBubble(c.name)}
-                className={`bubble-compact-chip ${selectedBubble === c.name ? 'active' : ''}`}
+                className={`bubble-compact-chip ${activeCategory.name === c.name ? 'active' : ''}`}
                 style={{ borderLeftColor: c.color }}
               >
                 <span style={{ fontSize: '1.4rem' }}>{c.icon}</span>
@@ -310,7 +275,7 @@ export default function Analysis() {
               style={{
                 cursor: 'pointer',
                 borderLeft: `4px solid ${c.color}`,
-                background: selectedBubble === c.name ? '#f8fafc' : '#ffffff'
+                background: activeCategory.name === c.name ? '#f8fafc' : '#ffffff'
               }}
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>

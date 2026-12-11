@@ -1,6 +1,39 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import './ChatView.css';
+import { getStoredTransactions } from '../../utils/transactionStore';
+import { formatINR, WALLET_UPDATED_EVENT } from '../../utils/walletBalance';
+import { requestForecast } from '../../utils/forecast';
+import { getStoredUser, getInitials } from '../../utils/userStore';
+import {
+  getChatSnapshot,
+  forecastReply,
+  anomalyReply,
+  budgetReply,
+  savingsReply,
+  largeTransactionsReply,
+  getBudgetCap,
+  LOG_TRANSACTION_REPLY,
+  MODEL_CODE_REPLY,
+  MODEL_CODE
+} from '../../utils/chatInsights';
+
+const FORECAST_COUNT_KEY = 'smart_expenses_chat_forecasts';
+
+function readForecastCount() {
+  const n = parseInt(localStorage.getItem(FORECAST_COUNT_KEY), 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function readPrimaryCard() {
+  try {
+    const cards = JSON.parse(localStorage.getItem('smart_expenses_cards') || '[]');
+    if (Array.isArray(cards) && cards.length > 0) return cards.find((c) => c.isPrimary) || cards[0];
+  } catch {
+    // ignore corrupt card data
+  }
+  return null;
+}
 
 export default function ChatView() {
   const navigate = useNavigate();
@@ -12,11 +45,26 @@ export default function ChatView() {
   const [activeNav, setActiveNav] = useState('home');
   const [activeRecentId, setActiveRecentId] = useState(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [stats, setStats] = useState({
-    sent: 1231,
-    received: 1876,
-    timeSaved: 45
-  });
+  const [, setStats] = useState({ sent: 0, received: 0 });
+  const [snapshot, setSnapshot] = useState(() => getChatSnapshot());
+  const [forecastCount, setForecastCount] = useState(readForecastCount);
+  const [primaryCard, setPrimaryCard] = useState(readPrimaryCard);
+  const [user, setUser] = useState(() => getStoredUser());
+
+  // Keep the side panels in step with the saved transactions, budget, cards and profile
+  useEffect(() => {
+    const refresh = () => {
+      setSnapshot(getChatSnapshot());
+      setPrimaryCard(readPrimaryCard());
+      setUser(getStoredUser());
+    };
+    const events = ['smart_expenses_transactions_updated', WALLET_UPDATED_EVENT, 'smart_expenses_cards_updated', 'smart_expenses_user_updated', 'storage'];
+    events.forEach((e) => window.addEventListener(e, refresh));
+    return () => events.forEach((e) => window.removeEventListener(e, refresh));
+  }, []);
+
+  const budgetCap = getBudgetCap();
+  const displayName = user.username || 'Your Profile';
 
   const chatBottomRef = useRef(null);
   const textareaRef = useRef(null);
@@ -25,9 +73,9 @@ export default function ChatView() {
   const recentChats = [
     { 
       id: 1, 
-      title: 'October 2026 Forecast', 
+      title: 'Next Month Forecast', 
       time: 'Today', 
-      initialMsg: 'Can you forecast my total expenditure for October 2026 using the RandomForest model?' 
+      initialMsg: 'Can you forecast my total expenditure for next month using the RandomForest model?' 
     },
     { 
       id: 2, 
@@ -45,7 +93,7 @@ export default function ChatView() {
       id: 4, 
       title: 'Retrain Random Forest Model', 
       time: 'Yesterday', 
-      initialMsg: 'How do I retrain the Scikit-learn Random Forest regressor with newly logged September expenses?' 
+      initialMsg: 'How do I retrain the Scikit-learn Random Forest regressor with newly logged expenses?' 
     },
     { 
       id: 5, 
@@ -114,7 +162,7 @@ export default function ChatView() {
           <circle cx="12" cy="12" r="2" />
         </svg>
       ),
-      prompt: 'Compare my September budget limits against actual spending and suggest reallocation for next month.'
+      prompt: 'Compare my budget limits against actual spending this month and suggest reallocation for next month.'
     },
     {
       title: 'ML Model script',
@@ -172,57 +220,53 @@ export default function ChatView() {
 
     const lower = userText.toLowerCase();
 
-    if (lower.includes('predict') || lower.includes('forecast') || lower.includes('next month')) {
-      replyText = `📊 **Machine Learning Expense Prediction (October 2026)**\n\nBased on your 124 historical transactions and seasonal trends evaluated by the Scikit-learn **Random Forest Regressor**:\n\n• **Predicted Total Spend**: ₹16,250.00 (± ₹420 confidence margin)\n• **Category Forecast Breakdown**:\n  - 🍔 Food & Dining: ₹6,800 (41.8%)\n  - 🚗 Travel & Commute: ₹3,100 (19.1%)\n  - 💡 Utilities & Bills: ₹2,450 (15.1%)\n  - 🛍️ Shopping & Leisure: ₹2,200 (13.5%)\n  - 💊 Healthcare: ₹1,700 (10.5%)\n\n⚡ **ML Model Confidence**: R² Score = 0.91 | Model trained on Supabase PostgreSQL transactions.`;
-    } else if (lower.includes('anomal') || lower.includes('spike') || lower.includes('outlier')) {
-      replyText = `🔍 **Spending Anomaly Detection Report**\n\nI scanned your last 30 days of expenses against your baseline rolling average:\n\n1. **High Dining Surge**: On Sept 14, an expenditure of **₹2,850.00** at "Gourmet Bistro" was 2.4x higher than your daily average food expense.\n2. **Weekend Grocery Spike**: Saturday supermarket purchases average **₹1,650.00**, representing 34% of your weekly grocery budget.\n3. **Recurring Subscriptions**: 3 recurring charges detected on the 1st totaling **₹1,199.00** (Streaming + Cloud storage).\n\n💡 *Recommendation*: Setting a weekend dining cap of ₹1,500 could reduce monthly variance by 18%.`;
-    } else if (lower.includes('budget') || lower.includes('optimi')) {
-      replyText = `🎯 **Monthly Budget Utilization & Optimization Plan**\n\n• **September Budget**: ₹20,000.00 | **Spent So Far**: ₹14,800.00 (74%)\n• **Days Remaining**: 7 days | **Daily Safe Spending Limit**: ₹742.85/day\n\n**Actionable Reallocations**:\n- ⚠️ **Food & Dining**: Currently at 88% (₹6,400 / ₹7,200). Recommend freezing non-essential dining for 5 days.\n- ✅ **Travel**: Safe at 56% (₹2,240 / ₹4,000). Surplus of ₹800 can be diverted to Emergency Savings.\n- ✅ **Utilities**: Fully paid on schedule (₹2,100 / ₹2,500).`;
-    } else if (lower.includes('log') || lower.includes('record') || lower.includes('add')) {
-      replyText = `✅ **Transaction Recorded Successfully!**\n\n• **Amount**: ₹1,450.00\n• **Category**: Grocery & Supermarket\n• **Payment Method**: UPI\n• **Date**: ${new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}\n• **Status**: Synced to Django Backend & Supabase DB\n\nYour updated monthly total is **₹16,250.00**. This transaction has been queued for the next ML model retraining cycle.`;
-    } else if (lower.includes('script') || lower.includes('code') || lower.includes('django') || lower.includes('python')) {
-      replyText = `Here is the production **Random Forest Inference Pipeline** used in your Django backend (\`backend/apps/predictions\`):`;
-      codeBlock = `import joblib
-import pandas as pd
-from sklearn.ensemble import RandomForestRegressor
-from django.db.models import Sum
-from apps.expenses.models import Expense
+    const transactions = getStoredTransactions();
+    const isForecast = /predict|forecast|next month/.test(lower);
+    let replyPromise;
 
-def generate_monthly_prediction(user_id, target_month=10):
-    # Fetch historical user transactions
-    qs = Expense.objects.filter(user_id=user_id).values('category', 'amount', 'date')
-    df = pd.DataFrame(qs)
-    
-    # Feature Engineering: Category frequency, day-of-month, rolling lag
-    df['day'] = pd.to_datetime(df['date']).dt.day
-    X = df[['day', 'category_id']]
-    y = df['amount']
-    
-    # Train / predict with RandomForest
-    rf_model = RandomForestRegressor(n_estimators=100, random_state=42)
-    rf_model.fit(X, y)
-    
-    # Forecast next period
-    forecast = rf_model.predict([[15, 1]]) # Mid-month estimate
-    return float(forecast[0])`;
+    if (/retrain|script|code|django|python|pipeline/.test(lower)) {
+      replyText = MODEL_CODE_REPLY;
+      codeBlock = MODEL_CODE;
+    } else if (isForecast) {
+      replyPromise = requestForecast(transactions).then(forecastReply);
+    } else if (/anomal|spike|outlier|unusual/.test(lower)) {
+      replyText = anomalyReply(transactions);
+    } else if (/budget|optimi/.test(lower)) {
+      replyText = budgetReply(transactions);
+    } else if (/(over|above)\s*₹?\s*[\d,]+/.test(lower) || /high-value|large transaction/.test(lower)) {
+      replyText = largeTransactionsReply(transactions, userText);
+    } else if (/sav(e|ing)/.test(lower)) {
+      replyText = savingsReply(transactions);
+    } else if (/\b(log|record|add)\b/.test(lower)) {
+      replyText = LOG_TRANSACTION_REPLY;
     } else {
-      replyText = `I have analyzed your request: "${userText}".\n\nAs your **Smart Expenses AI Copilot**, I can forecast upcoming bills, analyze category spending trends, detect unusual transaction spikes, or optimize your monthly budget plan. What would you like to explore next?`;
+      replyText = `I have analyzed your request: "${userText}".\n\nAs your **Smart Expenses AI Copilot**, I can forecast next month's spending, check your budget, detect unusual expenses, list large transactions, or suggest savings, all from the transactions you have saved. What would you like to explore next?`;
     }
 
-    setTimeout(() => {
+    const deliver = (text) => {
       setMessages((prev) => [
         ...prev,
         {
           id: Date.now() + 1,
           sender: 'ai',
-          text: replyText,
+          text,
           code: codeBlock,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
         }
       ]);
       setIsTyping(false);
       setStats((s) => ({ ...s, received: s.received + 1 }));
-    }, 1000);
+      if (isForecast) {
+        const next = readForecastCount() + 1;
+        localStorage.setItem(FORECAST_COUNT_KEY, String(next));
+        setForecastCount(next);
+      }
+    };
+
+    const minimumDelay = new Promise((resolve) => setTimeout(resolve, 600));
+    Promise.all([replyPromise || Promise.resolve(replyText), minimumDelay])
+      .then(([text]) => deliver(text))
+      .catch(() => deliver('Sorry, I could not compute that right now. Please try again.'));
   };
 
   const handleKeyDown = (e) => {
@@ -289,7 +333,7 @@ def generate_monthly_prediction(user_id, target_month=10):
             </button>
 
             {/* Notifications Bell */}
-            <button className="chat-icon-btn" title="Budget Alert: Dining 88% Limit">
+            <button className="chat-icon-btn" title={`Budget: ₹${formatINR(budgetCap)} per month`}>
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
                 <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
@@ -315,9 +359,9 @@ def generate_monthly_prediction(user_id, target_month=10):
             </button>
 
             {/* User Profile Avatar */}
-            <Link to="/dashboard/profile" title="Rakesh Kamath">
+            <Link to="/dashboard/profile" title={displayName}>
               <div className="chat-user-avatar">
-                <span>RK</span>
+                <span>{user.username ? getInitials(user.username) : '?'}</span>
               </div>
             </Link>
           </div>
@@ -644,11 +688,11 @@ def generate_monthly_prediction(user_id, target_month=10):
 
               {/* 3D Frosted Category Bubble & Orbit Spheres */}
               <div className="chat-hologram-stage">
-                <div className="chat-mini-orbit-bubble orbit-1" title="Groceries 32.8%">🛒</div>
-                <div className="chat-mini-orbit-bubble orbit-2" title="Cafes 14.8%">☕</div>
+                <div className="chat-mini-orbit-bubble orbit-1" title={snapshot.topCategories[0] ? `${snapshot.topCategories[0].category} ${snapshot.topCategories[0].pct.toFixed(1)}%` : 'No expenses yet'}>{snapshot.topCategories[0]?.icon || '🛒'}</div>
+                <div className="chat-mini-orbit-bubble orbit-2" title={snapshot.topCategories[1] ? `${snapshot.topCategories[1].category} ${snapshot.topCategories[1].pct.toFixed(1)}%` : 'No expenses yet'}>{snapshot.topCategories[1]?.icon || '☕'}</div>
                 <div className="chat-holo-sphere">
                   <span style={{ fontSize: '1.25rem' }}>🤖</span>
-                  <span style={{ fontSize: '0.62rem', fontWeight: 800, marginTop: '2px', color: '#e0f2fe' }}>R² 0.924</span>
+                  <span style={{ fontSize: '0.62rem', fontWeight: 800, marginTop: '2px', color: '#e0f2fe' }}>{snapshot.r2 !== null ? `R² ${snapshot.r2}` : 'R² N/A'}</span>
                 </div>
               </div>
             </div>
@@ -697,15 +741,15 @@ def generate_monthly_prediction(user_id, target_month=10):
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', marginTop: '0.2rem' }}>
                 <div className="chat-metric-row">
                   <span className="chat-metric-label">Transactions tracked</span>
-                  <span className="chat-metric-val">1,231</span>
+                  <span className="chat-metric-val">{snapshot.transactionCount.toLocaleString('en-IN')}</span>
                 </div>
                 <div className="chat-metric-row">
                   <span className="chat-metric-label">Predictions generated</span>
-                  <span className="chat-metric-val">1,876</span>
+                  <span className="chat-metric-val">{forecastCount.toLocaleString('en-IN')}</span>
                 </div>
                 <div className="chat-metric-row">
-                  <span className="chat-metric-label">Estimated savings</span>
-                  <span className="chat-metric-val" style={{ color: '#34d399' }}>₹45,200+</span>
+                  <span className="chat-metric-label">Saved this month</span>
+                  <span className="chat-metric-val" style={{ color: '#34d399' }}>₹{formatINR(snapshot.savedThisMonth)}</span>
                 </div>
               </div>
 
@@ -744,8 +788,8 @@ def generate_monthly_prediction(user_id, target_month=10):
             >
               <div className="chat-plus-star">💳</div>
               <div>
-                <div className="chat-plus-title">VISA •••• 9286 Active</div>
-                <div className="chat-plus-sub">Wallet: ₹1,04,250.00 Linked</div>
+                <div className="chat-plus-title">{primaryCard ? `${primaryCard.network} •••• ${primaryCard.last4} ${primaryCard.isFrozen ? 'Frozen' : 'Active'}` : 'No card linked'}</div>
+                <div className="chat-plus-sub">Wallet: {snapshot.balance < 0 ? '-' : ''}₹{formatINR(snapshot.balance)}</div>
               </div>
             </div>
           </aside>

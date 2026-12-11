@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { registerAccount } from '../utils/userStore';
 
 export default function Register() {
   const [formData, setFormData] = useState({
@@ -11,6 +12,7 @@ export default function Register() {
   });
   const [statusMessage, setStatusMessage] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const navigate = useNavigate();
 
   const handleChange = (e) => {
@@ -18,10 +20,24 @@ export default function Register() {
     setFormData((prev) => ({ ...prev, [name]: value }));
   };
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
+    if (isSubmitting) return;
     if (formData.password !== formData.confirmPassword) {
       alert("Passwords do not match!");
+      return;
+    }
+    setIsSubmitting(true);
+    // Creates the account with a salted password hash; the profile is loaded on sign-in
+    const result = await registerAccount({
+      username: formData.username,
+      email: formData.email,
+      phone_number: formData.phone_number,
+      password: formData.password,
+    });
+    if (!result.ok) {
+      setIsSubmitting(false);
+      alert(result.error);
       return;
     }
     setStatusMessage('Account created successfully! Redirecting to login...');

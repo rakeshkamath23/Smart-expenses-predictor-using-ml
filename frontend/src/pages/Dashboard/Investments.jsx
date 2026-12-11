@@ -85,9 +85,12 @@ export default function Investments() {
   const [holdings, setHoldings] = useState(() => {
     try {
       const saved = localStorage.getItem('smart_expenses_investments');
-      if (saved) {
+      // Sample holdings are only shown on first visit: an emptied portfolio stays empty
+      if (saved !== null) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed)) {
+          return parsed.filter((h) => h && Number.isFinite(Number(h.quantity)) && Number.isFinite(Number(h.buyAvg)) && Number.isFinite(Number(h.cmp)));
+        }
       }
     } catch {}
     return DEFAULT_HOLDINGS;
@@ -106,7 +109,7 @@ export default function Investments() {
   });
 
   // Calculate Aggregated Metrics
-  const { totalInvested, totalCurrentValue, totalGain, totalGainPct, dayGain, activeSipTotal } = useMemo(() => {
+  const { totalInvested, totalCurrentValue, totalGain, totalGainPct, activeSipTotal } = useMemo(() => {
     let invested = 0;
     let current = 0;
     let sips = 0;
@@ -119,14 +122,12 @@ export default function Investments() {
 
     const gain = current - invested;
     const gainPct = invested > 0 ? ((gain / invested) * 100).toFixed(2) : '0.00';
-    const day = current * 0.0071; // +0.71% 1-day estimated return
 
     return {
       totalInvested: invested,
       totalCurrentValue: current,
       totalGain: gain,
       totalGainPct: gainPct,
-      dayGain: day,
       activeSipTotal: sips
     };
   }, [holdings]);
@@ -173,8 +174,28 @@ export default function Investments() {
 
   const handleAddHolding = (e) => {
     e.preventDefault();
-    if (!formData.name || !formData.quantity || !formData.buyAvg || !formData.cmp) {
+    if (!formData.name.trim() || !formData.quantity || !formData.buyAvg || formData.cmp === '') {
       alert('Please fill out all required investment fields.');
+      return;
+    }
+    const quantity = parseFloat(formData.quantity);
+    const buyAvg = parseFloat(formData.buyAvg);
+    const cmp = parseFloat(formData.cmp);
+    const sipMonthly = parseFloat(formData.sipMonthly || 0);
+    if (!Number.isFinite(quantity) || quantity <= 0) {
+      alert('Quantity / units must be greater than 0.');
+      return;
+    }
+    if (!Number.isFinite(buyAvg) || buyAvg <= 0) {
+      alert('Average buy price must be greater than 0.');
+      return;
+    }
+    if (!Number.isFinite(cmp) || cmp < 0) {
+      alert('Current market price cannot be negative.');
+      return;
+    }
+    if (!Number.isFinite(sipMonthly) || sipMonthly < 0) {
+      alert('Monthly SIP amount cannot be negative.');
       return;
     }
 
@@ -198,15 +219,15 @@ export default function Investments() {
 
     const newEntry = {
       id: `inv-${Date.now()}`,
-      symbol: formData.symbol.toUpperCase() || formData.name.substring(0, 6).toUpperCase(),
-      name: formData.name,
+      symbol: formData.symbol.trim().toUpperCase() || formData.name.trim().substring(0, 6).toUpperCase(),
+      name: formData.name.trim(),
       assetClass: formData.assetClass,
       icon: iconMap[formData.assetClass] || '💼',
       color: colorMap[formData.assetClass] || '#38bdf8',
-      quantity: parseFloat(formData.quantity),
-      buyAvg: parseFloat(formData.buyAvg),
-      cmp: parseFloat(formData.cmp),
-      sipMonthly: parseFloat(formData.sipMonthly || 0),
+      quantity,
+      buyAvg,
+      cmp,
+      sipMonthly,
       sipDay: formData.sipDay || '5th of month'
     };
 
@@ -229,7 +250,7 @@ export default function Investments() {
 
   const handleDelete = (id, name) => {
     if (window.confirm(`Are you sure you want to remove "${name}" from your portfolio?`)) {
-      setHoldings(holdings.filter((h) => h.id !== id));
+      setHoldings((prev) => prev.filter((h) => h.id !== id));
       setNotification(`Removed "${name}" from investments.`);
       setTimeout(() => setNotification(''), 3000);
     }
@@ -351,11 +372,11 @@ export default function Investments() {
             </div>
 
             <span style={{ fontSize: '0.85rem', color: '#93c5fd' }}>
-              Today's Gain: <strong style={{ color: '#34d399' }}>+₹{Math.round(dayGain).toLocaleString('en-IN')} (+0.71%)</strong>
+              Today's Gain: <strong style={{ color: '#34d399' }}>N/A (prices entered manually)</strong>
             </span>
 
             <span style={{ fontSize: '0.85rem', color: '#93c5fd' }}>
-              XIRR / CAGR: <strong style={{ color: '#38bdf8' }}>16.4% p.a.</strong>
+              XIRR / CAGR: <strong style={{ color: '#38bdf8' }}>N/A (needs purchase dates)</strong>
             </span>
           </div>
 

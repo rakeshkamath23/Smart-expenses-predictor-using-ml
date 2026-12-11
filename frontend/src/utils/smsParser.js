@@ -157,228 +157,361 @@ export const BANK_SMS_SAMPLES = [
   }
 ];
 
+// Ready-made demonstration SMS texts (Bank SMS demo mode).
+// The date is filled with today's date so the transaction always falls in the
+// current month and is reflected in the Monthly Income / Expenses figures.
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+export function formatSmsDate(date = new Date()) {
+  return `${String(date.getDate()).padStart(2, '0')}-${SHORT_MONTHS[date.getMonth()]}-${date.getFullYear()}`;
+}
+
+export const DEMO_SMS = {
+  salary: (date = new Date()) =>
+    `Dear Customer, Your A/C XX1234 has been credited with INR 40000.00 towards SALARY on ${formatSmsDate(date)}.`,
+  expense: (date = new Date()) =>
+    `Dear Customer, Your A/C XX1234 has been debited with INR 2500.00 towards AMAZON on ${formatSmsDate(date)}.`
+};
+
+/** Local (not UTC) YYYY-MM-DD for a Date object */
+export function toLocalISODate(date = new Date()) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+/** True when the value is a real calendar date in YYYY-MM-DD form */
+export function isValidISODate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+}
+
+// Whole-word keyword matcher (prevents 'vi' matching "via", 'cred' matching "credited", etc.)
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const wordRegexCache = new Map();
+function containsWord(text, word) {
+  let re = wordRegexCache.get(word);
+  if (!re) {
+    re = new RegExp(`(^|[^a-z0-9])${escapeRegex(word.toLowerCase())}($|[^a-z0-9])`, 'i');
+    wordRegexCache.set(word, re);
+  }
+  return re.test(text);
+}
+
 /**
  * Detects bank identity from text or SMS sender ID
  */
 export function detectBank(text = '', sender = '') {
   const combined = `${sender} ${text}`.toLowerCase();
+  const has = (...words) => words.some((w) => containsWord(combined, w));
 
-  if (combined.includes('sbi') || combined.includes('state bank')) return BANK_DIRECTORY.sbi;
-  if (combined.includes('icici')) return BANK_DIRECTORY.icici;
-  if (combined.includes('axis')) return BANK_DIRECTORY.axis;
-  if (combined.includes('kotak')) return BANK_DIRECTORY.kotak;
-  if (combined.includes('pnb') || combined.includes('punjab national')) return BANK_DIRECTORY.pnb;
-  if (combined.includes('bob') || combined.includes('baroda')) return BANK_DIRECTORY.bob;
-  if (combined.includes('phonepe')) return BANK_DIRECTORY.phonepe;
-  if (combined.includes('gpay') || combined.includes('google pay')) return BANK_DIRECTORY.gpay;
-  if (combined.includes('paytm')) return BANK_DIRECTORY.paytm;
-  if (combined.includes('cred')) return BANK_DIRECTORY.cred;
+  if (has('sbi', 'sbiinb', 'state bank')) return BANK_DIRECTORY.sbi;
+  if (has('icici', 'icicib')) return BANK_DIRECTORY.icici;
+  if (has('axis', 'axisbk')) return BANK_DIRECTORY.axis;
+  if (has('kotak', 'kotakb')) return BANK_DIRECTORY.kotak;
+  if (has('pnb', 'pnbsms', 'punjab national')) return BANK_DIRECTORY.pnb;
+  if (has('bob', 'bobsms', 'baroda')) return BANK_DIRECTORY.bob;
+  if (has('phonepe')) return BANK_DIRECTORY.phonepe;
+  if (has('gpay', 'google pay')) return BANK_DIRECTORY.gpay;
+  if (has('paytm')) return BANK_DIRECTORY.paytm;
+  if (has('cred', 'credpay')) return BANK_DIRECTORY.cred;
 
   return {
-    name: 'Bank Notification Alert',
+    name: 'Bank SMS',
     code: 'BANK-ALERT',
-    icon: '⚡',
+    icon: '🏦',
     color: '#1e293b',
     badgeColor: '#38bdf8'
   };
 }
 
+const INCOME_ONLY_CATEGORIES = ['Salary / Payroll', 'Business & Sales', 'Investments & Returns'];
+
 /**
- * Automatically infers category based on text and merchant tokens
+ * Automatically infers category based on merchant / description tokens.
+ * The merchant is checked first, then the full SMS text.
+ *   SALARY -> Salary / Payroll (income), AMAZON -> Shopping & Apparel,
+ *   RESTAURANT -> Food & Groceries, FUEL -> Transport & Commute,
+ *   ELECTRICITY -> Bills & Utilities, anything unknown -> Other Expenses / Other Income
  */
-export function inferCategory(text, isIncome = false) {
-  const clean = text.toLowerCase();
+export function inferCategory(text, isIncome = false, merchant = '') {
+  const sources = [merchant, text].filter(Boolean).map((s) => s.toLowerCase());
 
   if (isIncome) {
-    if (clean.includes('salary') || clean.includes('payroll')) return 'Salary / Payroll';
-    if (clean.includes('dividend') || clean.includes('interest')) return 'Investments & Returns';
-    if (clean.includes('client') || clean.includes('consulting') || clean.includes('stripe')) return 'Business & Sales';
+    for (const src of sources) {
+      if (['salary', 'payroll', 'wages', 'stipend'].some((w) => containsWord(src, w))) return 'Salary / Payroll';
+      if (['dividend', 'interest', 'mutual fund', 'zerodha', 'groww'].some((w) => containsWord(src, w))) return 'Investments & Returns';
+      if (['client', 'consulting', 'stripe', 'razorpay', 'upwork', 'retainer'].some((w) => containsWord(src, w))) return 'Business & Sales';
+    }
     return 'Other Income';
   }
 
-  for (const [category, keywords] of Object.entries(CATEGORY_KEYWORDS)) {
-    if (category.includes('Salary') || category.includes('Business') || category.includes('Investments')) continue;
-    for (const kw of keywords) {
-      if (clean.includes(kw)) {
-        return category;
-      }
+  for (const src of sources) {
+    for (const [category, keywords] of Object.entries(CATEGORY_KEYWORDS)) {
+      if (INCOME_ONLY_CATEGORIES.includes(category)) continue;
+      if (keywords.some((kw) => containsWord(src, kw))) return category;
     }
   }
 
-  return 'Food & Groceries'; // Sensible default discretionary category
+  return 'Other Expenses';
+}
+
+const MONTH_INDEX = {
+  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+  jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12
+};
+
+function buildISODate(year, month, day) {
+  let y = Number(year);
+  if (y < 100) y += 2000;
+  const m = Number(month);
+  const d = Number(day);
+  const iso = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  return isValidISODate(iso) ? iso : null;
 }
 
 /**
- * Extracts transaction date from SMS text
+ * Extracts the transaction date from SMS text.
+ * Returns { date: 'YYYY-MM-DD' | null, raw: matched text | null }.
+ * raw !== null && date === null means a date was present but is not a real calendar date.
  */
 function extractDate(text) {
-  const datePatterns = [
-    /(\d{1,2})[-/]([A-Za-z]{3}|\d{1,2})[-/](\d{2,4})/,
-    /(\d{1,2})\s*([A-Za-z]{3})\s*(\d{2,4})?/
-  ];
-
-  const months = {
-    jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
-    jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12'
-  };
-
-  for (const pattern of datePatterns) {
-    const match = text.match(pattern);
-    if (match) {
-      let day = match[1].padStart(2, '0');
-      let month = match[2].toLowerCase();
-      let year = match[3] || '2026';
-
-      if (year.length === 2) year = `20${year}`;
-      if (months[month]) {
-        month = months[month];
-      } else if (!isNaN(parseInt(month, 10))) {
-        month = month.padStart(2, '0');
-      } else {
-        month = '10';
-      }
-
-      return `${year}-${month}-${day}`;
-    }
+  // 01-Dec-2026, 01 Dec 2026, 1-December-26, 01Dec26
+  const named = text.match(/\b(\d{1,2})[-/\s.]?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[-/\s.,']*(\d{4}|\d{2})\b/i);
+  if (named) {
+    return { date: buildISODate(named[3], MONTH_INDEX[named[2].toLowerCase()], named[1]), raw: named[0] };
   }
-
-  return new Date().toISOString().split('T')[0];
+  // 2026-12-01
+  const iso = text.match(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/);
+  if (iso) {
+    return { date: buildISODate(iso[1], iso[2], iso[3]), raw: iso[0] };
+  }
+  // 01/12/2026, 01-12-26 (Indian day-first format)
+  const numeric = text.match(/\b(\d{1,2})[-/.](\d{1,2})[-/.](\d{4}|\d{2})\b/);
+  if (numeric) {
+    return { date: buildISODate(numeric[3], numeric[2], numeric[1]), raw: numeric[0] };
+  }
+  return { date: null, raw: null };
 }
 
+/** Detects transaction direction from the first credit/debit keyword in the SMS */
+function detectTransactionType(lower) {
+  const debit = lower.search(/\b(debited|spent|paid|withdrawn|sent|deducted|purchase[ds]?)\b/);
+  const credit = lower.search(/\b(credited|received|deposited|refunded|refund)\b/);
+  if (debit === -1 && credit === -1) return null;
+  if (debit === -1) return 'credit';
+  if (credit === -1) return 'debit';
+  return credit < debit ? 'credit' : 'debit';
+}
+
+const NUMBER_PATTERN = '([0-9][0-9,]*(?:\\.[0-9]{1,2})?)';
+
+function toAmount(raw) {
+  const value = parseFloat(String(raw).replace(/,/g, ''));
+  return Number.isFinite(value) ? value : NaN;
+}
+
+/** Extracts the transaction amount, ignoring "Avl Bal" / "limit" figures */
+function extractAmount(text) {
+  const currencyRe = new RegExp(`(?:\\b(?:rs|inr)(?![a-z])\\.?|₹)\\s*${NUMBER_PATTERN}`, 'gi');
+  let match;
+  while ((match = currencyRe.exec(text)) !== null) {
+    const before = text.slice(Math.max(0, match.index - 25), match.index).toLowerCase();
+    if (/(bal(ance)?|limit|avl|available)\s*[:.-]?\s*(is\s*)?$/.test(before)) continue;
+    const value = toAmount(match[1]);
+    if (value > 0) return value;
+  }
+
+  const keywordRe = new RegExp(`\\b(?:debited|credited|spent|paid|withdrawn|received|deposited)\\s+(?:by|with|for|of)?\\s*${NUMBER_PATTERN}`, 'i');
+  const kw = text.match(keywordRe);
+  if (kw) {
+    const value = toAmount(kw[1]);
+    if (value > 0) return value;
+  }
+  return 0;
+}
+
+const MERCHANT_STOP = '(?=\\s+on\\s+(?:\\d|date)|\\s+(?:avl|ref|utr|bal|txn|via|using|from|for\\s+(?:rs|inr))\\b|[.,;](?:\\s|$)|$)';
+const MERCHANT_PATTERNS = [
+  new RegExp(`\\btowards\\s+(.+?)${MERCHANT_STOP}`, 'i'),
+  new RegExp(`\\b(?:info|vpa)[:\\s-]+(.+?)${MERCHANT_STOP}`, 'i'),
+  new RegExp(`\\bat\\s+(.+?)${MERCHANT_STOP}`, 'i'),
+  new RegExp(`\\bto\\s+(?!your\\b|a\\/c\\b|ac\\b|acct\\b|account\\b)(.+?)${MERCHANT_STOP}`, 'i'),
+  new RegExp(`\\bfrom\\s+(?!your\\b|a\\/c\\b|ac\\b|acct\\b|account\\b)(.+?)${MERCHANT_STOP}`, 'i')
+];
+
+function titleCase(words) {
+  return words
+    .map((w) => (w.length <= 2 && w === w.toUpperCase() ? w : w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()))
+    .join(' ');
+}
+
+/** Extracts merchant / transaction description */
+function extractMerchant(text) {
+  for (const pattern of MERCHANT_PATTERNS) {
+    const match = text.match(pattern);
+    if (!match || !match[1]) continue;
+    const candidate = match[1]
+      .replace(/^(upi|vpa|pos|bil|imps|neft)[\s*/_-]+/i, '')
+      .replace(/[_/-]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (candidate.length < 2 || /^(rs|inr|₹)?\s*[\d.,]+$/i.test(candidate)) continue;
+    return titleCase(candidate.split(' ').slice(0, 5));
+  }
+  return '';
+}
+
+const ACCOUNT_PREFIX = '\\b(?:a\\/c|ac|acct|account|card)(?:\\s*(?:no\\.?|number|ending(?:\\s+(?:with|in))?))?\\s*[:#]?\\s*';
+
+/** Masks an account / card number, keeping only the last 4 digits (e.g. XX1234) */
+export function maskAccountRef(digits) {
+  if (!digits) return null;
+  const clean = String(digits).replace(/\D/g, '');
+  if (!clean) return null;
+  return `XX${clean.slice(-4)}`;
+}
+
+/** Removes full account / card numbers from SMS text before it is stored or displayed */
+export function maskSensitiveText(text = '') {
+  return String(text)
+    .replace(new RegExp(`(${ACCOUNT_PREFIX})[*xX.]*\\s*(\\d{5,})`, 'gi'), (_, prefix, digits) => `${prefix}XX${digits.slice(-4)}`)
+    .replace(/\b\d{12,19}\b/g, (digits) => `XXXX${digits.slice(-4)}`);
+}
+
+/** Stable fingerprint of an SMS used for duplicate detection */
+export function smsFingerprint(text = '') {
+  const normalized = String(text).toLowerCase().replace(/\s+/g, ' ').trim();
+  let hash = 5381;
+  for (let i = 0; i < normalized.length; i += 1) {
+    hash = ((hash << 5) + hash + normalized.charCodeAt(i)) >>> 0;
+  }
+  return `sms_${hash.toString(16)}_${normalized.length}`;
+}
+
+export const MAX_TRANSACTION_AMOUNT = 10000000; // ₹1 crore sanity limit
+
 /**
- * Main Bank SMS & Notification Parser
+ * Main Bank SMS Parser
+ * Returns null for empty input; otherwise an object with success, errors and warnings.
+ * Nothing is saved here: the caller shows the result for review and confirmation.
  */
 export function parseBankSMS(rawText, sender = '') {
   if (!rawText || typeof rawText !== 'string' || rawText.trim().length === 0) {
     return null;
   }
 
-  const text = rawText.trim();
+  const text = rawText.trim().replace(/\s+/g, ' ');
   const lower = text.toLowerCase();
+  const errors = [];
+  const warnings = [];
 
-  // 1. Determine Income vs Expense
-  const isIncome = (
-    lower.includes('credited') ||
-    lower.includes('credit of') ||
-    lower.includes('received') ||
-    lower.includes('deposited') ||
-    lower.includes('refund')
-  ) && !lower.includes('debited');
-
-  // 2. Extract Amount
-  let amount = 0;
-  const amountRegexes = [
-    /(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d{1,2})?)/i,
-    /debited\s+(?:by|with)?\s*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d{1,2})?)/i,
-    /credited\s+(?:by|with)?\s*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d{1,2})?)/i,
-    /spent\s+(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d{1,2})?)/i,
-    /paid\s+(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d{1,2})?)/i
-  ];
-
-  for (const regex of amountRegexes) {
-    const match = text.match(regex);
-    if (match && match[1]) {
-      const rawNum = match[1].replace(/,/g, '');
-      const parsed = parseFloat(rawNum);
-      if (!isNaN(parsed) && parsed > 0) {
-        amount = parsed;
-        break;
-      }
-    }
+  if (text.length < 20) {
+    errors.push('This text is too short to be a bank transaction SMS.');
   }
 
-  // 3. Extract Merchant or Beneficiary
-  let merchant = '';
-  const merchantPatterns = [
-    /(?:info|towards|at|to|transfer to|vpa)\s+([A-Za-z0-9\s._\-&]+?)(?:\.|\s+on|\s+using|\s+ref|\s+avl|\s+upi|$)/i,
-    /paid\s+.*?to\s+([A-Za-z0-9\s._\-&]+?)(?:\s+using|\s+for|\s+upi|\.|$)/i,
-    /spent\s+.*?at\s+([A-Za-z0-9\s._\-&]+?)(?:\s+on|\s+using|\.|$)/i
-  ];
+  // 1. Credit or Debit
+  const type = detectTransactionType(lower);
+  if (!type) {
+    errors.push('Could not find "credited" or "debited" (or similar) in the SMS, so the transaction type is unknown.');
+  }
+  const isIncome = type === 'credit';
 
-  for (const pattern of merchantPatterns) {
-    const match = text.match(pattern);
-    if (match && match[1]) {
-      let candidate = match[1].trim();
-      candidate = candidate.replace(/^(upi[-_]|bil\*|pos\*|vpa[-_])/i, '');
-      if (candidate.length > 2 && !candidate.toLowerCase().startsWith('rs')) {
-        merchant = candidate.split(' ')
-          .slice(0, 4)
-          .map(w => w.charAt(0).toUpperCase() + w.slice(1))
-          .join(' ');
-        break;
-      }
-    }
+  // 2. Amount
+  const amount = extractAmount(text);
+  if (!amount) {
+    errors.push('No transaction amount found. The SMS should contain an amount such as "INR 2500.00" or "Rs 540".');
+  } else if (amount > MAX_TRANSACTION_AMOUNT) {
+    errors.push(`The amount ₹${amount.toLocaleString('en-IN')} is above the ₹1 crore limit for a single transaction.`);
   }
 
+  // 3. Merchant / description
+  let merchant = extractMerchant(text);
   if (!merchant) {
-    merchant = isIncome ? 'Direct Account Credit' : 'Merchant Payment';
+    merchant = isIncome ? 'Bank Credit' : 'Bank Debit';
+    warnings.push('No merchant or description found. Please enter one before saving.');
   }
 
-  // 4. Extract Payment Method and Card/Account number
-  let cardOrAccount = null;
-  const acctMatch = text.match(/(?:a\/c|acct|card|ending)\s*[*xX]*(\d{4})/i);
-  if (acctMatch) {
-    cardOrAccount = acctMatch[1];
+  // 4. Date
+  const today = toLocalISODate(new Date());
+  const { date: parsedDate, raw: rawDate } = extractDate(text);
+  let date = parsedDate;
+  if (rawDate && !parsedDate) {
+    errors.push(`The date "${rawDate}" in the SMS is not a valid calendar date. Please correct it.`);
+    date = today;
+  } else if (!rawDate) {
+    warnings.push("No date found in the SMS. Today's date has been used; you can change it.");
+    date = today;
+  } else if (date > today) {
+    warnings.push(`The SMS date (${date}) is in the future. Please check it before saving.`);
   }
 
-  let method = 'UPI / Digital Wallet (GPay, PhonePe, Paytm)';
-  if (lower.includes('card ending') || lower.includes('card **') || lower.includes('card *')) {
-    method = `Smart Card •••• ${cardOrAccount || '9286'}`;
-  } else if (lower.includes('a/c') || lower.includes('acct') || lower.includes('neft') || lower.includes('imps')) {
-    method = `Bank Direct Transfer (A/c •••• ${cardOrAccount || '9286'})`;
-  } else if (lower.includes('cash')) {
+  // 5. Account reference (masked)
+  const acctMatch = text.match(new RegExp(`${ACCOUNT_PREFIX}[*xX.]*\\s*(\\d{3,})`, 'i'));
+  const last4 = acctMatch ? acctMatch[1].slice(-4) : null;
+  const accountRef = maskAccountRef(last4);
+
+  // 6. Payment method
+  let method = 'Bank Direct Transfer (NEFT / IMPS)';
+  if (/\bcard\b/.test(lower)) {
+    method = last4 ? `Card •••• ${last4}` : 'Debit / Credit Card';
+  } else if (/\bupi\b|phonepe|gpay|google pay|paytm/.test(lower)) {
+    method = 'UPI / Digital Wallet (GPay, PhonePe, Paytm)';
+  } else if (last4) {
+    method = `Bank Account •••• ${last4}`;
+  } else if (/\bcash\b/.test(lower)) {
     method = 'Cash / In-Hand';
   }
 
-  // 5. Extract Reference / UTR Number
+  // 7. Reference / UTR number
   let refNumber = null;
-  const refMatch = text.match(/(?:ref|utr|id|txn)\s*(?:no\.?|id|:)?\s*([A-Za-z0-9]{6,16})/i);
-  if (refMatch) {
+  const refMatch = text.match(/\b(?:ref(?:erence)?|utr|txn(?:\s*id)?|transaction\s+id|upi\s+ref)\b\.?\s*(?:no\.?|id|number)?\s*[:#-]?\s*([A-Za-z0-9]{6,22})/i);
+  if (refMatch && /\d/.test(refMatch[1])) {
     refNumber = refMatch[1];
   }
 
-  // 6. Extract Available Balance if present
+  // 8. Available balance, if present (informational only)
   let availBalance = null;
-  const balMatch = text.match(/(?:avl|avail|available)?\s*(?:bal|balance|limit)\s*(?:is|:)?\s*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d{1,2})?)/i);
-  if (balMatch && balMatch[1]) {
-    const b = parseFloat(balMatch[1].replace(/,/g, ''));
-    if (!isNaN(b)) {
-      availBalance = b;
-    }
+  const balMatch = text.match(new RegExp(`\\b(?:avl|avail|available)?\\.?\\s*(?:bal|balance)\\b\\.?\\s*(?:is|:)?\\s*(?:rs\\.?|inr|₹)?\\s*${NUMBER_PATTERN}`, 'i'));
+  if (balMatch) {
+    const b = toAmount(balMatch[1]);
+    if (!Number.isNaN(b)) availBalance = b;
   }
 
-  // 7. Detect Bank Identity
+  // 9. Bank identity & category
   const bankInfo = detectBank(text, sender);
+  const category = inferCategory(text, isIncome, merchant);
 
-  // 8. Infer Category
-  const category = inferCategory(merchant + ' ' + text, isIncome);
-
-  // 9. Extract Date
-  const date = extractDate(text);
-
-  // 10. Confidence Score
-  let confidence = 80;
-  if (amount > 0) confidence += 10;
-  if (merchant && merchant !== 'Merchant Payment') confidence += 5;
-  if (refNumber || cardOrAccount) confidence += 4;
+  // 10. Confidence (how many fields were found directly in the SMS)
+  let confidence = 40;
+  if (type) confidence += 20;
+  if (amount) confidence += 20;
+  if (!warnings.some((w) => w.startsWith('No merchant'))) confidence += 8;
+  if (parsedDate) confidence += 8;
+  if (accountRef || refNumber) confidence += 3;
 
   return {
-    success: amount > 0,
-    amount: amount,
-    isIncome: isIncome,
-    merchant: merchant,
-    category: category,
-    method: method,
-    date: date,
-    refNumber: refNumber,
-    cardOrAccount: cardOrAccount,
-    availBalance: availBalance,
+    success: errors.length === 0,
+    errors,
+    warnings,
+    type,
+    amount,
+    isIncome,
+    merchant,
+    category,
+    method,
+    date,
+    refNumber,
+    accountRef,
+    cardOrAccount: last4,
+    availBalance,
     bankName: bankInfo.name,
     bankIcon: bankInfo.icon,
     bankColor: bankInfo.color,
     bankBadgeColor: bankInfo.badgeColor,
     confidence: Math.min(confidence, 99),
-    rawText: text,
+    rawText: maskSensitiveText(text),
+    fingerprint: smsFingerprint(text),
     timestamp: new Date().toISOString()
   };
 }

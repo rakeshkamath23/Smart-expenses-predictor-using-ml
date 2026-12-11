@@ -2,26 +2,67 @@ import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { getStoredTransactions } from '../../utils/transactionStore';
 import Interactive3DCard from '../../components/Interactive3DCard';
+import { getStoredUser } from '../../utils/userStore';
+import {
+  calculateWalletSummary,
+  getInitialBalance,
+  setInitialBalance,
+  formatINR,
+  sortByDateDesc,
+  WALLET_UPDATED_EVENT
+} from '../../utils/walletBalance';
 
 export default function Overview() {
   const [currency] = useState('₹');
   const [transactions, setTransactions] = useState(() => getStoredTransactions());
+  const [initialBalance, setInitialBalanceState] = useState(() => getInitialBalance());
+  const [editingInitial, setEditingInitial] = useState(false);
+  const [initialInput, setInitialInput] = useState('');
+  const [initialError, setInitialError] = useState('');
 
   useEffect(() => {
     const handleUpdate = () => {
       setTransactions(getStoredTransactions());
+      setInitialBalanceState(getInitialBalance());
     };
+    // 'storage' keeps other open tabs in sync too
     window.addEventListener('smart_expenses_transactions_updated', handleUpdate);
-    return () => window.removeEventListener('smart_expenses_transactions_updated', handleUpdate);
+    window.addEventListener(WALLET_UPDATED_EVENT, handleUpdate);
+    window.addEventListener('storage', handleUpdate);
+    return () => {
+      window.removeEventListener('smart_expenses_transactions_updated', handleUpdate);
+      window.removeEventListener(WALLET_UPDATED_EVENT, handleUpdate);
+      window.removeEventListener('storage', handleUpdate);
+    };
   }, []);
 
+  // Live wallet figures: Current Balance = Initial Balance + Total Credits - Total Debits
+  const wallet = calculateWalletSummary(transactions, initialBalance);
+  const [balanceWhole, balanceDecimals] = formatINR(wallet.balance).split('.');
+  const recentTransactions = sortByDateDesc(transactions).slice(0, 6);
+  const topCategories = wallet.categoryBreakdown.slice(0, 5);
+
+  const handleSaveInitialBalance = (e) => {
+    e.preventDefault();
+    const value = Number(initialInput);
+    if (initialInput.trim() === '' || !Number.isFinite(value) || value < 0) {
+      setInitialError('Enter an amount of ₹0 or more.');
+      return;
+    }
+    setInitialBalance(value);
+    setInitialError('');
+    setEditingInitial(false);
+  };
+
   const [primaryCard, setPrimaryCard] = useState(() => {
+    const username = getStoredUser().username;
     try {
       const saved = localStorage.getItem('smart_expenses_cards');
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed.find((c) => c.isPrimary) || parsed[0];
+          const card = parsed.find((c) => c.isPrimary) || parsed[0];
+          return username ? { ...card, nameOnCard: username } : card;
         }
       }
     } catch {
@@ -30,7 +71,7 @@ export default function Overview() {
     return {
       network: 'VISA',
       last4: '9286',
-      nameOnCard: 'Rakesh Kamath',
+      nameOnCard: username || 'Cardholder',
       expiry: '08/32',
       theme: 'sapphire'
     };
@@ -38,12 +79,15 @@ export default function Overview() {
 
   useEffect(() => {
     const handleCardSync = () => {
+      const username = getStoredUser().username;
       try {
         const saved = localStorage.getItem('smart_expenses_cards');
         if (saved) {
           const parsed = JSON.parse(saved);
           if (Array.isArray(parsed) && parsed.length > 0) {
-            setPrimaryCard(parsed.find((c) => c.isPrimary) || parsed[0]);
+            const card = parsed.find((c) => c.isPrimary) || parsed[0];
+            setPrimaryCard(username ? { ...card, nameOnCard: username } : card);
+            return;
           }
         }
       } catch {
@@ -52,9 +96,11 @@ export default function Overview() {
     };
     window.addEventListener('storage', handleCardSync);
     window.addEventListener('smart_expenses_cards_updated', handleCardSync);
+    window.addEventListener('smart_expenses_user_updated', handleCardSync);
     return () => {
       window.removeEventListener('storage', handleCardSync);
       window.removeEventListener('smart_expenses_cards_updated', handleCardSync);
+      window.removeEventListener('smart_expenses_user_updated', handleCardSync);
     };
   }, []);
 
@@ -79,13 +125,17 @@ export default function Overview() {
             </div>
 
             <div className="overview-balance-display">
-              ₹1,04,250<span style={{ fontSize: '0.65em', opacity: 0.85 }}>.00</span>
+              {wallet.balance < 0 ? '-' : ''}₹{balanceWhole}<span style={{ fontSize: '0.65em', opacity: 0.85 }}>.{balanceDecimals}</span>
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', marginTop: '0.6rem' }}>
               <div className="delta-pill-badge">
-                <span>↗</span>
-                <span>2.45% this month</span>
+                <span>{wallet.monthNet < 0 ? '↘' : '↗'}</span>
+                <span>
+                  {wallet.monthChangePct !== null
+                    ? `${wallet.monthChangePct >= 0 ? '+' : ''}${wallet.monthChangePct.toFixed(2)}% this month`
+                    : `${wallet.monthNet < 0 ? '-' : '+'}₹${formatINR(wallet.monthNet)} this month`}
+                </span>
               </div>
               <div style={{
                 display: 'inline-flex',
@@ -100,13 +150,80 @@ export default function Overview() {
                 fontWeight: 700
               }}>
                 <span>🛡️</span>
-                <span>34.2% Monthly Savings Rate</span>
+                <span>
+                  {wallet.monthlySavingsRate !== null
+                    ? `${wallet.monthlySavingsRate.toFixed(1)}% Monthly Savings Rate`
+                    : 'Monthly Savings Rate: no income yet'}
+                </span>
+              </div>
+              <div style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.35rem',
+                padding: '0.3rem 0.75rem',
+                borderRadius: '9999px',
+                backgroundColor: 'rgba(52, 211, 153, 0.15)',
+                border: '1px solid rgba(52, 211, 153, 0.35)',
+                color: '#6ee7b7',
+                fontSize: '0.78rem',
+                fontWeight: 700
+              }}>
+                <span>💰</span>
+                <span>Monthly Income {wallet.monthlyIncome > 0 ? '+' : ''}₹{formatINR(wallet.monthlyIncome)}</span>
+              </div>
+              <div style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.35rem',
+                padding: '0.3rem 0.75rem',
+                borderRadius: '9999px',
+                backgroundColor: 'rgba(248, 113, 113, 0.15)',
+                border: '1px solid rgba(248, 113, 113, 0.35)',
+                color: '#fca5a5',
+                fontSize: '0.78rem',
+                fontWeight: 700
+              }}>
+                <span>🧾</span>
+                <span>Monthly Expenses {wallet.monthlyExpenses > 0 ? '-' : ''}₹{formatINR(wallet.monthlyExpenses)}</span>
               </div>
             </div>
 
             <p style={{ color: '#bfdbfe', fontSize: '0.88rem', marginTop: '1rem', maxWidth: '480px', lineHeight: 1.5 }}>
-              Aggregated across active physical cards, Supabase PostgreSQL transactions, and automated ML forecasting.
+              Initial balance ₹{formatINR(wallet.initialBalance)} + credits ₹{formatINR(wallet.totalCredits)} − debits ₹{formatINR(wallet.totalDebits)}
+              {' '}(calculated live from your saved transactions; {wallet.monthLabel} figures shown above).{' '}
+              {!editingInitial && (
+                <button
+                  type="button"
+                  onClick={() => { setInitialInput(String(wallet.initialBalance)); setInitialError(''); setEditingInitial(true); }}
+                  style={{ background: 'none', border: 'none', padding: 0, color: '#7dd3fc', fontSize: 'inherit', fontWeight: 700, textDecoration: 'underline', cursor: 'pointer' }}
+                >
+                  Edit initial balance
+                </button>
+              )}
             </p>
+            {editingInitial && (
+              <form onSubmit={handleSaveInitialBalance} style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', marginTop: '0.5rem' }}>
+                <label htmlFor="initial-balance-input" style={{ color: '#bfdbfe', fontSize: '0.82rem', fontWeight: 600 }}>
+                  Initial balance (₹)
+                </label>
+                <input
+                  id="initial-balance-input"
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={initialInput}
+                  onChange={(e) => setInitialInput(e.target.value)}
+                  style={{ width: '140px', padding: '0.35rem 0.6rem', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.3)', background: 'rgba(7, 21, 46, 0.6)', color: '#fff', fontSize: '0.85rem' }}
+                />
+                <button type="submit" style={{ padding: '0.35rem 0.8rem', borderRadius: '8px', border: 'none', background: '#2563eb', color: '#fff', fontWeight: 700, fontSize: '0.8rem', cursor: 'pointer' }}>
+                  Save
+                </button>
+                <button type="button" onClick={() => { setEditingInitial(false); setInitialError(''); }} style={{ padding: '0.35rem 0.8rem', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.3)', background: 'transparent', color: '#cbd5e1', fontSize: '0.8rem', cursor: 'pointer' }}>
+                  Cancel
+                </button>
+                {initialError && <span style={{ color: '#fca5a5', fontSize: '0.8rem' }}>{initialError}</span>}
+              </form>
+            )}
           </div>
 
           {/* Realistic 3D Interactive Payment Card */}
@@ -175,7 +292,7 @@ export default function Overview() {
                 🔮 Category Bubble Analytics
               </h3>
               <p style={{ fontSize: '0.85rem', color: '#93c5fd', margin: 0 }}>
-                Interactive 3D proportional category distribution for September 2026.
+                Share of your recorded spending by category, calculated from saved transactions.
               </p>
             </div>
             <Link to="/dashboard/analysis" className="btn btn-primary" style={{ padding: '0.55rem 1.25rem', fontSize: '0.85rem' }}>
@@ -184,35 +301,16 @@ export default function Overview() {
           </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '0.75rem' }}>
-            <div style={{ padding: '0.85rem', borderRadius: '16px', background: 'rgba(255, 255, 255, 0.08)', border: '1px solid rgba(255, 255, 255, 0.15)', textAlign: 'center' }}>
-              <div style={{ fontSize: '1.4rem' }}>🛒</div>
-              <div style={{ fontSize: '0.78rem', color: '#93c5fd', marginTop: '0.2rem' }}>Groceries</div>
-              <div style={{ fontSize: '1rem', fontWeight: 800, marginTop: '0.15rem' }}>32.8%</div>
-            </div>
-
-            <div style={{ padding: '0.85rem', borderRadius: '16px', background: 'rgba(255, 255, 255, 0.08)', border: '1px solid rgba(255, 255, 255, 0.15)', textAlign: 'center' }}>
-              <div style={{ fontSize: '1.4rem' }}>👕</div>
-              <div style={{ fontSize: '0.78rem', color: '#93c5fd', marginTop: '0.2rem' }}>Clothes</div>
-              <div style={{ fontSize: '1rem', fontWeight: 800, marginTop: '0.15rem' }}>16.1%</div>
-            </div>
-
-            <div style={{ padding: '0.85rem', borderRadius: '16px', background: 'rgba(255, 255, 255, 0.08)', border: '1px solid rgba(255, 255, 255, 0.15)', textAlign: 'center' }}>
-              <div style={{ fontSize: '1.4rem' }}>☕</div>
-              <div style={{ fontSize: '0.78rem', color: '#93c5fd', marginTop: '0.2rem' }}>Cafes</div>
-              <div style={{ fontSize: '1rem', fontWeight: 800, marginTop: '0.15rem' }}>14.8%</div>
-            </div>
-
-            <div style={{ padding: '0.85rem', borderRadius: '16px', background: 'rgba(255, 255, 255, 0.08)', border: '1px solid rgba(255, 255, 255, 0.15)', textAlign: 'center' }}>
-              <div style={{ fontSize: '1.4rem' }}>🏋️</div>
-              <div style={{ fontSize: '0.78rem', color: '#93c5fd', marginTop: '0.2rem' }}>Sport</div>
-              <div style={{ fontSize: '1rem', fontWeight: 800, marginTop: '0.15rem' }}>11.3%</div>
-            </div>
-
-            <div style={{ padding: '0.85rem', borderRadius: '16px', background: 'rgba(255, 255, 255, 0.08)', border: '1px solid rgba(255, 255, 255, 0.15)', textAlign: 'center' }}>
-              <div style={{ fontSize: '1.4rem' }}>💖</div>
-              <div style={{ fontSize: '0.78rem', color: '#93c5fd', marginTop: '0.2rem' }}>Health</div>
-              <div style={{ fontSize: '1rem', fontWeight: 800, marginTop: '0.15rem' }}>8.4%</div>
-            </div>
+            {topCategories.length === 0 && (
+              <div style={{ fontSize: '0.85rem', color: '#93c5fd' }}>No expenses recorded yet.</div>
+            )}
+            {topCategories.map((cat) => (
+              <div key={cat.category} title={`₹${formatINR(cat.amount)}`} style={{ padding: '0.85rem', borderRadius: '16px', background: 'rgba(255, 255, 255, 0.08)', border: '1px solid rgba(255, 255, 255, 0.15)', textAlign: 'center' }}>
+                <div style={{ fontSize: '1.4rem' }}>{cat.icon}</div>
+                <div style={{ fontSize: '0.78rem', color: '#93c5fd', marginTop: '0.2rem' }}>{cat.category}</div>
+                <div style={{ fontSize: '1rem', fontWeight: 800, marginTop: '0.15rem' }}>{cat.pct.toFixed(1)}%</div>
+              </div>
+            ))}
           </div>
         </div>
 
@@ -228,7 +326,12 @@ export default function Overview() {
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-            {transactions.map((tx) => (
+            {recentTransactions.length === 0 && (
+              <div className="card-white" style={{ padding: '1.1rem 1.35rem', color: 'var(--text-dark-subtle)', fontSize: '0.9rem' }}>
+                No transactions yet. Add one from Add Expense.
+              </div>
+            )}
+            {recentTransactions.map((tx) => (
               <div
                 key={tx.id}
                 className="card-white"

@@ -8,9 +8,21 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.0/howto/deployment/checklist/
 
-SECRET_KEY = config('SECRET_KEY', default='django-insecure-smart-expenses-secret-key-change-in-production-2026')
+INSECURE_DEFAULT_SECRET_KEY = 'django-insecure-smart-expenses-secret-key-change-in-production-2026'
+SECRET_KEY = config('SECRET_KEY', default=INSECURE_DEFAULT_SECRET_KEY)
 
-DEBUG = config('DEBUG', default=True, cast=bool)
+# Debug must be switched on explicitly (DEBUG=True in .env for local development)
+DEBUG = config('DEBUG', default=False, cast=bool)
+
+if not DEBUG and SECRET_KEY == INSECURE_DEFAULT_SECRET_KEY:
+    import warnings
+    warnings.warn(
+        'SECRET_KEY is the public default value. Set a unique SECRET_KEY environment variable in production.',
+        RuntimeWarning,
+    )
+
+# Shared secret for the optional bank SMS webhook (disabled when empty)
+BANK_WEBHOOK_TOKEN = config('BANK_WEBHOOK_TOKEN', default='')
 
 ALLOWED_HOSTS = config('ALLOWED_HOSTS', default='127.0.0.1,localhost,.onrender.com,.railway.app,.vercel.app', cast=Csv())
 

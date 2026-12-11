@@ -1,24 +1,49 @@
 import React, { useState } from 'react';
 import { getStoredTransactions } from '../../utils/transactionStore';
 
+/** One CSV cell: quoted, quotes doubled, and spreadsheet formulas neutralised (=, +, -, @, tab, CR) */
+function csvCell(value) {
+  let text = value === null || value === undefined ? '' : String(value);
+  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+function localDateStamp(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 export default function Reports() {
   const [downloading, setDownloading] = useState(false);
-  const transactions = getStoredTransactions();
 
   const handleExportCSV = () => {
+    if (downloading) return;
     setDownloading(true);
     setTimeout(() => {
-      const headers = "ID,Date,Merchant,Category,Amount,Type,Payment Method,Notes\n";
-      const rows = transactions.map(t => 
-        `"${t.id}","${t.date || ''}","${(t.merchant || t.name || '').replace(/"/g, '""')}","${t.category || ''}","${Math.abs(t.amount || 0)}","${t.isIncome ? 'Income' : 'Expense'}","${t.method || ''}","${(t.notes || '').replace(/"/g, '""')}"`
-      ).join("\n");
-      const csvData = headers + rows;
+      // Read at click time so the export always matches what is saved now
+      const transactions = getStoredTransactions();
+      const headers = ['ID', 'Date', 'Merchant', 'Category', 'Amount', 'Type', 'Payment Method', 'Source', 'Notes'];
+      const rows = transactions.map((t) => [
+        t.id,
+        t.date || '',
+        t.merchant || t.name || '',
+        t.category || '',
+        Math.abs(Number(t.amount) || 0).toFixed(2),
+        t.isIncome ? 'Income' : 'Expense',
+        t.method || '',
+        t.source || 'Manual',
+        t.notes || ''
+      ].map(csvCell).join(','));
+      // BOM so Excel opens ₹ and other non-ASCII text as UTF-8
+      const csvData = '\uFEFF' + [headers.map(csvCell).join(','), ...rows].join('\r\n');
       const blob = new Blob([csvData], { type: 'text/csv;charset=utf-8;' });
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.setAttribute('href', url);
-      a.setAttribute('download', `smart_expenses_report_${new Date().toISOString().split('T')[0]}.csv`);
+      a.setAttribute('download', `smart_expenses_report_${localDateStamp()}.csv`);
+      document.body.appendChild(a);
       a.click();
+      a.remove();
+      setTimeout(() => window.URL.revokeObjectURL(url), 1000);
       setDownloading(false);
     }, 500);
   };

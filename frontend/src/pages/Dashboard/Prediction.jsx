@@ -1,26 +1,76 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Link } from 'react-router-dom';
+import { getStoredTransactions } from '../../utils/transactionStore';
+import { computeBrowserForecast, requestForecast, monthLabel, shortMonthLabel, daysInMonth } from '../../utils/forecast';
+
+// Forecast categories are grouped into the six rows shown on this page
+const CATEGORY_BUCKETS = [
+  { id: 'food', name: 'Food & Groceries', icon: '🍔', color: '#38bdf8', match: ['Food & Groceries'] },
+  { id: 'bills', name: 'Bills & Utilities', icon: '💡', color: '#60a5fa', match: ['Bills & Utilities'] },
+  { id: 'shopping', name: 'Shopping & Apparel', icon: '🛍', color: '#818cf8', match: ['Shopping & Apparel'] },
+  { id: 'transport', name: 'Transport & Commute', icon: '🚗', color: '#34d399', match: ['Transport & Commute'] },
+  { id: 'entertainment', name: 'Entertainment & Cafes', icon: '🎬', color: '#fbbf24', match: ['Entertainment & Leisure'] },
+  { id: 'other', name: 'Health & Other', icon: '📦', color: '#f43f5e', match: null } // everything else
+];
+
+function getBudgetCap() {
+  try {
+    const value = parseFloat(localStorage.getItem('smart_expenses_budget_limit'));
+    return Number.isFinite(value) && value > 0 ? value : 20000;
+  } catch {
+    return 20000;
+  }
+}
 
 export default function Prediction() {
-  // Base ML Prediction Data
-  const basePrediction = 15420.0;
-  const lastMonthExpenses = 14560.0;
-  const lastMonthLabel = 'September 2026';
-  const predictedMonthLabel = 'October 2026';
-  const monthlyBudgetCap = 20000.0;
-  const confidenceMin = 14750.0;
-  const confidenceMax = 16090.0;
-  const daysInNextMonth = 31;
+  // Forecast from the saved transactions: shown immediately with the in-browser model,
+  // then replaced by the scikit-learn backend result when the backend is reachable
+  const [transactions, setTransactions] = useState(() => getStoredTransactions());
+  const [forecast, setForecast] = useState(() => computeBrowserForecast(getStoredTransactions()));
 
-  // Base Category Forecasts (Sum = ₹15,420)
-  const initialCategories = [
-    { id: 'food', name: 'Food & Groceries', icon: '🍔', baseAmount: 5350, color: '#38bdf8' },
-    { id: 'bills', name: 'Bills & Utilities', icon: '💡', baseAmount: 2600, color: '#60a5fa' },
-    { id: 'shopping', name: 'Shopping & Apparel', icon: '🛍', baseAmount: 2750, color: '#818cf8' },
-    { id: 'transport', name: 'Transport & Commute', icon: '🚗', baseAmount: 1950, color: '#34d399' },
-    { id: 'entertainment', name: 'Entertainment & Cafes', icon: '🎬', baseAmount: 1520, color: '#fbbf24' },
-    { id: 'other', name: 'Health & Other', icon: '📦', baseAmount: 1250, color: '#f43f5e' },
-  ];
+  useEffect(() => {
+    const handleUpdate = () => setTransactions(getStoredTransactions());
+    window.addEventListener('smart_expenses_transactions_updated', handleUpdate);
+    window.addEventListener('storage', handleUpdate);
+    return () => {
+      window.removeEventListener('smart_expenses_transactions_updated', handleUpdate);
+      window.removeEventListener('storage', handleUpdate);
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    setForecast(computeBrowserForecast(transactions));
+    requestForecast(transactions).then((result) => {
+      if (!cancelled) setForecast(result);
+    });
+    return () => { cancelled = true; };
+  }, [transactions]);
+
+  const lastMonthExpenses = Math.round(forecast.last_month_total);
+  const lastMonthLabel = monthLabel(forecast.last_month);
+  const predictedMonthLabel = monthLabel(forecast.predicted_month);
+  const monthlyBudgetCap = getBudgetCap();
+  const confidenceMin = Math.round(forecast.interval[0]);
+  const confidenceMax = Math.round(forecast.interval[1]);
+  const daysInNextMonth = daysInMonth(forecast.predicted_month);
+  const modelName = forecast.model;
+  const engineNote = forecast.engine === 'scikit-learn' ? 'scikit-learn (Django backend)' : 'in-browser fallback (backend offline)';
+  const trainingCount = forecast.training.transactions;
+  const r2Text = forecast.metrics?.r2 !== null && forecast.metrics?.r2 !== undefined ? forecast.metrics.r2.toFixed(3) : 'N/A';
+  const maeText = forecast.metrics ? `₹${forecast.metrics.mae.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : 'N/A';
+
+  // Category forecasts grouped into the page's six rows
+  const initialCategories = CATEGORY_BUCKETS.map((bucket) => ({
+    id: bucket.id,
+    name: bucket.name,
+    icon: bucket.icon,
+    color: bucket.color,
+    baseAmount: Math.round(forecast.categories
+      .filter((c) => (bucket.match ? bucket.match.includes(c.category) : !CATEGORY_BUCKETS.some((b) => b.match && b.match.includes(c.category))))
+      .reduce((sum, c) => sum + c.predicted, 0))
+  }));
+  const basePrediction = initialCategories.reduce((sum, c) => sum + c.baseAmount, 0);
 
   // Interactive What-If Reduction State (in percentages)
   const [reductions, setReductions] = useState({
@@ -65,7 +115,7 @@ export default function Prediction() {
 
     const newTotal = basePrediction - totalSavings;
     const diff = newTotal - lastMonthExpenses;
-    const pctChange = ((diff / lastMonthExpenses) * 100).toFixed(1);
+    const pctChange = lastMonthExpenses > 0 ? ((diff / lastMonthExpenses) * 100).toFixed(1) : '0.0';
     const daily = (newTotal / daysInNextMonth).toFixed(2);
     const remaining = Math.max(0, monthlyBudgetCap - newTotal);
     const util = ((newTotal / monthlyBudgetCap) * 100).toFixed(1);
@@ -83,16 +133,15 @@ export default function Prediction() {
       isIncrease: diff > 0,
       isDecrease: diff < 0
     };
-  }, [reductions]);
+  }, [reductions, forecast, basePrediction, lastMonthExpenses, daysInNextMonth, monthlyBudgetCap]);
 
-  // Historical + Forecast Monthly Trend Data (Dynamically synchronized)
+  // Historical (last 5 months of real spend) + forecast trend
+  const recentHistory = forecast.history.slice(-5);
   const trendData = [
-    { month: 'May', amount: 12400, isForecast: false },
-    { month: 'Jun', amount: 13850, isForecast: false },
-    { month: 'Jul', amount: 13200, isForecast: false },
-    { month: 'Aug', amount: 14100, isForecast: false },
-    { month: 'Sep', amount: 14560, isForecast: false, isCurrent: true },
-    { month: 'Oct', amount: adjustedTotal, isForecast: true },
+    ...(recentHistory.length > 0
+      ? recentHistory.map((h, i) => ({ month: shortMonthLabel(h.month), amount: Math.round(h.total), isForecast: false, isCurrent: i === recentHistory.length - 1 }))
+      : [{ month: '—', amount: 0, isForecast: false, isCurrent: true }]),
+    { month: forecast.predicted_month ? shortMonthLabel(forecast.predicted_month) : 'Next', amount: Math.round(adjustedTotal), isForecast: true },
   ];
 
   // Handler for category percentage adjustments
@@ -108,14 +157,17 @@ export default function Prediction() {
     setReductions({ food: 0, shopping: 0, entertainment: 0, transport: 0 });
   };
 
-  const handleRetrain = () => {
+  // Retrain on the latest saved transactions
+  const handleRetrain = async () => {
     setIsRetraining(true);
     setRetrainSuccess(false);
-    setTimeout(() => {
-      setIsRetraining(false);
-      setRetrainSuccess(true);
-      setTimeout(() => setRetrainSuccess(false), 4000);
-    }, 1200);
+    const latest = getStoredTransactions();
+    const result = await requestForecast(latest);
+    setTransactions(latest);
+    setForecast(result);
+    setIsRetraining(false);
+    setRetrainSuccess(true);
+    setTimeout(() => setRetrainSuccess(false), 4000);
   };
 
   // SVG Chart Dimensions & Calculations
@@ -125,8 +177,10 @@ export default function Prediction() {
   const padRight = 45;
   const padTop = 30;
   const padBottom = 35;
-  const minVal = 10000;
-  const maxVal = 18000;
+  // Y-axis range follows the data
+  const trendAmounts = trendData.map((d) => d.amount);
+  const minVal = Math.max(0, Math.floor((Math.min(...trendAmounts) * 0.85) / 1000) * 1000);
+  const maxVal = Math.max(minVal + 1000, Math.ceil((Math.max(...trendAmounts) * 1.1) / 1000) * 1000);
 
   const points = trendData.map((d, i) => {
     const x = padLeft + (i / (trendData.length - 1)) * (chartWidth - padLeft - padRight);
@@ -134,9 +188,9 @@ export default function Prediction() {
     return { ...d, x, y };
   });
 
-  const historicalPoints = points.slice(0, 5);
-  const forecastPoint = points[5];
-  const lastHistoricalPoint = points[4];
+  const historicalPoints = points.slice(0, -1);
+  const forecastPoint = points[points.length - 1];
+  const lastHistoricalPoint = points[points.length - 2];
 
   // SVG Path strings
   const historicalPath = historicalPoints.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.y}`).join(' ');
@@ -144,7 +198,7 @@ export default function Prediction() {
   const areaPath = `${historicalPath} L ${forecastPoint.x} ${forecastPoint.y} L ${forecastPoint.x} ${chartHeight - padBottom} L ${points[0].x} ${chartHeight - padBottom} Z`;
 
   // Proportional Comparison Bars
-  const maxCompValue = Math.max(lastMonthExpenses, adjustedTotal) * 1.05;
+  const maxCompValue = Math.max(lastMonthExpenses, adjustedTotal, 1) * 1.05;
   const lastMonthBarPct = ((lastMonthExpenses / maxCompValue) * 100).toFixed(1);
   const predictedBarPct = ((adjustedTotal / maxCompValue) * 100).toFixed(1);
 
@@ -369,7 +423,7 @@ export default function Prediction() {
           <div style={{ fontSize: '0.78rem', color: '#93c5fd', marginTop: '0.5rem', textAlign: 'center' }}>
             {activeChartHover 
               ? `${activeChartHover.month}: ₹${activeChartHover.amount.toLocaleString('en-IN')} (${activeChartHover.isForecast ? 'Estimated Forecast' : 'Settled Spend'})`
-              : 'Consistent 5-month spending velocity utilized by Scikit-learn Random Forest model.'}
+              : `${recentHistory.length}-month spending history used by the ${modelName} model (${engineNote}).`}
           </div>
         </div>
       </div>
@@ -406,10 +460,10 @@ export default function Prediction() {
         }}>
           <div style={{ fontSize: '0.8rem', color: '#93c5fd', fontWeight: 600 }}>Model Accuracy</div>
           <div style={{ fontSize: '1.65rem', fontWeight: 800, color: '#ffffff', marginTop: '0.2rem' }}>
-            R² 0.938
+            R² {r2Text}
           </div>
           <div style={{ fontSize: '0.78rem', color: '#38bdf8', fontWeight: 600, marginTop: '0.2rem' }}>
-            MAE: ₹118.20 / record
+            {forecast.metrics ? `MAE: ${maeText} / category (tested on ${monthLabel(forecast.metrics.evaluated_month)})` : 'Needs 3+ months of history to measure'}
           </div>
         </div>
 
@@ -724,26 +778,26 @@ export default function Prediction() {
 
             {retrainSuccess && (
               <div style={{ padding: '0.45rem 0.75rem', borderRadius: '8px', backgroundColor: 'rgba(52, 211, 153, 0.15)', border: '1px solid rgba(52, 211, 153, 0.3)', color: '#6ee7b7', fontSize: '0.78rem', marginBottom: '0.75rem' }}>
-                ✅ Model retrained with 1,420 historical records. R² = 0.938.
+                ✅ Model retrained with {trainingCount.toLocaleString('en-IN')} historical records. R² = {r2Text}.
               </div>
             )}
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem', fontSize: '0.84rem' }}>
               <div>
                 <div style={{ color: '#93c5fd', fontSize: '0.75rem' }}>Algorithm:</div>
-                <div style={{ fontWeight: 600, color: '#ffffff' }}>Random Forest Regression</div>
+                <div style={{ fontWeight: 600, color: '#ffffff' }}>{modelName}</div>
               </div>
               <div>
                 <div style={{ color: '#93c5fd', fontSize: '0.75rem' }}>Training Records:</div>
-                <div style={{ fontWeight: 600, color: '#ffffff' }}>1,420 transactions</div>
+                <div style={{ fontWeight: 600, color: '#ffffff' }}>{trainingCount.toLocaleString('en-IN')} transactions</div>
               </div>
               <div>
                 <div style={{ color: '#93c5fd', fontSize: '0.75rem' }}>Model Score:</div>
-                <div style={{ fontWeight: 600, color: '#34d399' }}>R² = 0.938</div>
+                <div style={{ fontWeight: 600, color: '#34d399' }}>R² = {r2Text}</div>
               </div>
               <div>
                 <div style={{ color: '#93c5fd', fontSize: '0.75rem' }}>Prediction Period:</div>
-                <div style={{ fontWeight: 600, color: '#38bdf8' }}>Next Month (October)</div>
+                <div style={{ fontWeight: 600, color: '#38bdf8' }}>Next Month ({predictedMonthLabel.split(' ')[0]})</div>
               </div>
             </div>
           </div>
@@ -1000,7 +1054,7 @@ export default function Prediction() {
                 { step: '1', title: 'Transaction Data' },
                 { step: '2', title: 'Data Preprocessing' },
                 { step: '3', title: 'Feature Extraction' },
-                { step: '4', title: 'Random Forest Model' },
+                { step: '4', title: modelName },
                 { step: '5', title: 'Expense Prediction' },
                 { step: '6', title: 'Budget Insight' },
               ].map((stage, idx) => (
@@ -1028,7 +1082,7 @@ export default function Prediction() {
             </div>
 
             <p style={{ color: '#93c5fd', fontSize: '0.84rem', margin: 0, lineHeight: 1.5 }}>
-              The model extracts key numerical features including 30-day spending velocity, category-wise moving averages, day-of-week seasonality, and payment mode variance to train an ensemble of 150 Decision Trees (Scikit-learn <code>RandomForestRegressor</code>).
+              Your saved expenses are grouped into monthly totals per category. Features per category are the month of the year, the previous two months' spend and the 3-month rolling average. With enough history these train an ensemble of 200 Decision Trees (Scikit-learn <code>RandomForestRegressor</code>, backend/apps/predictions/ml.py); with less history a weighted moving average is used. Accuracy is measured by re-predicting the latest month from the earlier months.
             </p>
           </div>
         )}
