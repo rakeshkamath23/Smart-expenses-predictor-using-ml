@@ -179,6 +179,10 @@ REST_FRAMEWORK = {
         'rest_framework.authentication.SessionAuthentication',
         'rest_framework.authentication.BasicAuthentication',
     ],
+    # Brute-force protection for /api/auth/login/ and /api/auth/register/ (per client IP)
+    'DEFAULT_THROTTLE_RATES': {
+        'auth': config('AUTH_RATE_LIMIT', default='10/min'),
+    },
 }
 
 # Unfold Modern Admin Configuration

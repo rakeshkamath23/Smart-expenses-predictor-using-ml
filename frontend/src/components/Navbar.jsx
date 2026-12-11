@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { NavLink, Link } from 'react-router-dom';
+import { NavLink, Link, useNavigate } from 'react-router-dom';
 import { getBankNotificationAuditLog } from '../utils/transactionStore';
-import { getStoredUser, getInitials } from '../utils/userStore';
+import { getStoredUser, getInitials, logout } from '../utils/userStore';
 
 export default function Navbar() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -9,6 +9,14 @@ export default function Navbar() {
   const [recentAudit, setRecentAudit] = useState(() => getBankNotificationAuditLog());
   const notifDropdownRef = useRef(null);
   const [user, setUser] = useState(() => getStoredUser());
+  const navigate = useNavigate();
+
+  const handleLogout = () => {
+    setMobileMenuOpen(false);
+    setShowNotifications(false);
+    logout();
+    navigate('/login', { replace: true });
+  };
 
   useEffect(() => {
     const updateAudit = () => {
@@ -57,10 +65,11 @@ export default function Navbar() {
       backdropFilter: 'blur(24px)',
       WebkitBackdropFilter: 'blur(24px)'
     }}>
-      <div className="container" style={{
+      <div className="container nav-bar-inner" style={{
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'space-between',
+        gap: '1rem',
         height: '72px'
       }}>
         {/* Brand */}
@@ -72,6 +81,8 @@ export default function Navbar() {
             display: 'flex',
             alignItems: 'center',
             gap: '0.65rem',
+            flexShrink: 0,
+            whiteSpace: 'nowrap',
             fontWeight: 800,
             fontSize: '1.25rem',
             letterSpacing: '-0.02em',
@@ -118,14 +129,19 @@ export default function Navbar() {
         <div style={{
           display: 'flex',
           alignItems: 'center',
-          gap: '0.5rem',
+          gap: '0.35rem',
+          minWidth: 0,
+          flexWrap: 'nowrap',
         }} className="desktop-nav">
           {navLinks.map((link) => (
             <NavLink
               key={link.to}
               to={link.to}
               end={link.to === '/dashboard'}
+              className="nav-pill"
               style={({ isActive }) => ({
+                whiteSpace: 'nowrap',
+                flexShrink: 0,
                 fontSize: '0.86rem',
                 fontWeight: (isActive || link.isHighlight) ? 600 : 500,
                 color: isActive ? '#ffffff' : (link.isHighlight ? '#7dd3fc' : '#bfdbfe'),
@@ -146,7 +162,7 @@ export default function Navbar() {
           ))}
 
           {/* User Avatar & Notifications */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', marginLeft: '0.5rem', position: 'relative' }} ref={notifDropdownRef}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', marginLeft: '0.5rem', position: 'relative', flexShrink: 0 }} ref={notifDropdownRef}>
             <button
               onClick={() => setShowNotifications(!showNotifications)}
               style={{
@@ -316,6 +332,31 @@ export default function Navbar() {
                 {getInitials(user.username || '')}
               </div>
             </Link>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              title="Log out"
+              aria-label="Log out"
+              style={{
+                width: '36px',
+                height: '36px',
+                borderRadius: '50%',
+                background: 'rgba(255, 255, 255, 0.08)',
+                border: '1px solid rgba(255, 255, 255, 0.15)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: '#fca5a5',
+                cursor: 'pointer'
+              }}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                <polyline points="16 17 21 12 16 7" />
+                <line x1="21" y1="12" x2="9" y2="12" />
+              </svg>
+            </button>
           </div>
         </div>
 
@@ -395,6 +436,27 @@ export default function Navbar() {
             <span>👤</span>
             <span>Account Profile & Cards</span>
           </NavLink>
+          <button
+            type="button"
+            onClick={handleLogout}
+            style={{
+              padding: '0.7rem 1rem',
+              borderRadius: '10px',
+              color: '#fca5a5',
+              backgroundColor: 'rgba(244, 63, 94, 0.08)',
+              border: '1px solid rgba(244, 63, 94, 0.25)',
+              fontSize: '0.92rem',
+              fontWeight: 600,
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.5rem',
+              cursor: 'pointer',
+              textAlign: 'left'
+            }}
+          >
+            <span>⎋</span>
+            <span>Log out{user.username ? ` (${user.username})` : ''}</span>
+          </button>
         </div>
       )}
 
@@ -417,7 +479,16 @@ export default function Navbar() {
         .brand-logo-link:active {
           transform: translateY(0) scale(0.98);
         }
-        @media (max-width: 1024px) {
+        /* Mid-size screens: tighter pills so every link stays on one line */
+        @media (max-width: 1560px) {
+          .nav-pill { padding: 0.4rem 0.6rem !important; font-size: 0.8rem !important; }
+          .brand-title-text { font-size: 1.2rem !important; }
+        }
+        @media (max-width: 1340px) {
+          .nav-pill { padding: 0.38rem 0.48rem !important; font-size: 0.76rem !important; }
+        }
+        /* Below this the links no longer fit: switch to the menu button */
+        @media (max-width: 1220px) {
           .desktop-nav { display: none !important; }
           .mobile-toggle { display: block !important; }
         }

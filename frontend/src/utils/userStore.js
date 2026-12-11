@@ -4,6 +4,8 @@
  * data to localStorage, so name/email/phone flow from Register → Profile → Navbar.
  */
 
+import api from '../api/axios';
+
 const USER_KEY = 'smart_expenses_user';
 
 /** Returns initials (up to 2 chars) from a username or full name */
@@ -46,7 +48,28 @@ export function saveUserFields(fields = {}) {
  * Passwords are never stored: only a per-account random salt and SHA-256(salt + password).
  * ---------------------------------------------------------------------------------------- */
 const ACCOUNTS_KEY = 'smart_expenses_accounts';
-export const MIN_PASSWORD_LENGTH = 6;
+export const MIN_PASSWORD_LENGTH = 8;
+const SERVER_TIMEOUT_MS = 5000;
+
+/** POST to the Django auth API. Returns { status, data } or null when the server cannot be reached. */
+async function callAuthApi(path, body) {
+  try {
+    const res = await api.post(path, body, { timeout: SERVER_TIMEOUT_MS });
+    return { status: res.status, data: res.data };
+  } catch (err) {
+    if (err?.response) return { status: err.response.status, data: err.response.data };
+    return null; // offline / backend not running
+  }
+}
+
+function startSession(profile) {
+  const current = getStoredUser();
+  // Same person signing in again keeps their saved profile extras; a different account starts clean
+  const next = normalize(current.username) === normalize(profile.username) ? { ...current, ...profile } : profile;
+  localStorage.setItem(USER_KEY, JSON.stringify(next));
+  window.dispatchEvent(new Event('smart_expenses_user_updated'));
+  return next;
+}
 export const DEMO_ACCOUNT = {
   username: 'rakesh',
   password: 'password123',
@@ -159,6 +182,17 @@ export async function registerAccount({ username, email, phone_number = '', pass
   if (findAccount(cleanName, accounts) || findAccount(cleanEmail, accounts)) {
     return { ok: false, error: 'An account with this username or email already exists.' };
   }
+
+  // Prefer a real server account (the same user table as Django /admin/)
+  const server = await callAuthApi('/auth/register/', {
+    username: cleanName, email: cleanEmail, phone_number: String(phone_number || '').trim(), password
+  });
+  if (server && server.status === 201) return { ok: true, server: true };
+  if (server && server.status < 500 && server.status !== 404) {
+    return { ok: false, error: server.data?.error || 'Registration failed. Please check your details.' };
+  }
+
+  // Backend offline: keep the account in this browser only
   const salt = newSalt();
   accounts.push({
     username: cleanName,
@@ -195,19 +229,44 @@ export async function ensureDemoAccount() {
  */
 export async function authenticate(identifier, password) {
   await ensureDemoAccount();
+
+  // 1. Server accounts (Django users, including admins created with createsuperuser)
+  const server = await callAuthApi('/auth/login/', { username: String(identifier || '').trim(), password });
+  if (server && server.status === 200 && server.data?.user) {
+    const u = server.data.user;
+    const user = startSession({
+      username: u.username,
+      email: u.email || '',
+      phone_number: u.phone_number || '',
+      isAdmin: Boolean(u.is_staff || u.is_superuser),
+      authSource: 'server',
+      isLoggedIn: true
+    });
+    return { ok: true, user };
+  }
+  if (server && server.status === 429) {
+    return { ok: false, error: 'Too many sign-in attempts. Please wait a minute and try again.' };
+  }
+
+  // 2. Accounts kept in this browser (demo account, or created while the backend was offline)
   const account = findAccount(identifier);
   if (!account || (await hashPassword(password, account.salt)) !== account.passwordHash) {
-    return { ok: false, error: 'Incorrect username/email or password.' };
+    return {
+      ok: false,
+      error: server ? 'Incorrect username/email or password.' : 'Incorrect username/email or password. (The server is offline, so only accounts saved in this browser can sign in.)'
+    };
   }
-  const current = getStoredUser();
-  const profile = { username: account.username, email: account.email, phone_number: account.phone_number, isLoggedIn: true };
-  // Same person signing in again keeps their saved profile extras; a different account starts clean
-  const next = normalize(current.username) === normalize(account.username) ? { ...current, ...profile } : profile;
-  localStorage.setItem(USER_KEY, JSON.stringify(next));
-  window.dispatchEvent(new Event('smart_expenses_user_updated'));
-  return { ok: true, user: next };
+  const user = startSession({ username: account.username, email: account.email, phone_number: account.phone_number, isAdmin: false, authSource: 'local', isLoggedIn: true });
+  return { ok: true, user };
 }
 
 export function isAuthenticated() {
   return getStoredUser().isLoggedIn === true;
+}
+
+/** Signs the current user out. Profile data stays on this device; protected pages require signing in again. */
+export function logout() {
+  const current = getStoredUser();
+  localStorage.setItem(USER_KEY, JSON.stringify({ ...current, isLoggedIn: false }));
+  window.dispatchEvent(new Event('smart_expenses_user_updated'));
 }

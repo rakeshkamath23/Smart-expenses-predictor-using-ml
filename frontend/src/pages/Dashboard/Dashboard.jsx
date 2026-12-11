@@ -9,7 +9,7 @@ export default function Dashboard() {
   return (
     <div className="dashboard-viewport">
       <div style={{
-        maxWidth: '1280px',
+        maxWidth: 'none',
         margin: '0 auto',
         width: '100%',
         minWidth: 0
@@ -20,17 +20,17 @@ export default function Dashboard() {
         .dashboard-viewport {
           min-height: calc(100vh - 72px);
           width: 100%;
-          padding: 2rem 1.5rem 3.5rem;
+          padding: 2rem var(--page-gutter) 3.5rem;
           box-sizing: border-box;
         }
         @media (max-width: 768px) {
           .dashboard-viewport {
-            padding: 1.25rem 1rem 3rem;
+            padding: 1.25rem var(--page-gutter) 3rem;
           }
         }
         @media (max-width: 420px) {
           .dashboard-viewport {
-            padding: 1rem 0.65rem 2.5rem;
+            padding: 1rem var(--page-gutter) 2.5rem;
           }
         }
       `}</style>
