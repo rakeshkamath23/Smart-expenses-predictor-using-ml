@@ -25,6 +25,7 @@ import {
 } from '../../utils/smsParser';
 import { calculateWalletSummary, projectBalance, formatINR } from '../../utils/walletBalance';
 import { performReceiptOCR, parseReceiptText, SAMPLE_RECEIPTS } from '../../utils/receiptParser';
+import ReceiptCapture from '../../components/ReceiptCapture';
 
 export default function AddExpense() {
   const navigate = useNavigate();
@@ -461,10 +462,9 @@ export default function AddExpense() {
     }
   };
 
-  // Handle OCR upload
-  const handleOcrFileUpload = async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
+  // Handle a receipt image from Upload Photo, drag & drop or the camera
+  const handleReceiptImage = async (file) => {
+    if (!file || ocrScanning) return;
 
     if (file.size > 8 * 1024 * 1024) {
       setErrorMessage('Receipt image must be under 8MB');
@@ -472,6 +472,7 @@ export default function AddExpense() {
     }
 
     setReceiptFile(file);
+    setActiveSampleReceipt(null);
     const reader = new FileReader();
     reader.onload = async () => {
       setReceiptPreview(reader.result);
@@ -1631,38 +1632,18 @@ export default function AddExpense() {
         {/* ============================================================== */}
         {collectionMode === 'ocr' && (
           <div>
-            {/* Upload Area */}
+            {/* Upload Area: upload / drag & drop, or live camera */}
             <div style={{ marginBottom: '1.5rem' }}>
-              <label style={{
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'center',
-                justifyContent: 'center',
-                padding: '2rem 1.5rem',
-                borderRadius: '20px',
-                background: 'rgba(7, 21, 46, 0.6)',
-                border: '2px dashed rgba(139, 92, 246, 0.45)',
-                cursor: 'pointer',
-                transition: 'all 0.2s ease',
-                textAlign: 'center'
-              }}
-              onMouseEnter={(e) => e.currentTarget.style.borderColor = '#8b5cf6'}
-              onMouseLeave={(e) => e.currentTarget.style.borderColor = 'rgba(139, 92, 246, 0.45)'}
-              >
-                <input
-                  type="file"
-                  accept="image/*"
-                  onChange={handleOcrFileUpload}
-                  style={{ display: 'none' }}
-                />
-                <span style={{ fontSize: '2.5rem', marginBottom: '0.6rem' }}>📸</span>
-                <span style={{ fontSize: '1.05rem', fontWeight: 700, color: '#ffffff' }}>
-                  Upload Receipt / Bill Photo
-                </span>
-                <span style={{ fontSize: '0.82rem', color: '#93c5fd', marginTop: '0.2rem' }}>
-                  Drop PNG, JPG or camera capture (Powered by Tesseract.js Neural OCR)
-                </span>
-              </label>
+              <ReceiptCapture
+                onImage={handleReceiptImage}
+                previewUrl={receiptPreview}
+                fileName={receiptFile?.name}
+                disabled={ocrScanning}
+                onError={setErrorMessage}
+              />
+              <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: '0.6rem', textAlign: 'center' }}>
+                Powered by Tesseract.js OCR, running in your browser. The image is not uploaded anywhere.
+              </div>
             </div>
 
             {/* Quick Test Receipt Samples */}
